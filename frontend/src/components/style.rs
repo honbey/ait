@@ -48,6 +48,8 @@ pub const CLASS_BG_MUTED: &str = "bg-gray-100 dark:bg-ink-800";
 pub const CLASS_PILL_GREEN: &str =
     "bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-400";
 pub const CLASS_PILL_RED: &str = "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-400";
+pub const CLASS_PILL_BLUE: &str =
+    "bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-400";
 pub const CLASS_FORM_ERROR: &str = "text-red-500 text-sm";
 pub const CLASS_DISABLED_INPUT: &str = "w-full px-3 py-2 border border-gray-300 \
     dark:border-ink-600 rounded-lg bg-gray-100 dark:bg-ink-700 \

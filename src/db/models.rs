@@ -192,6 +192,11 @@ pub struct AccessEvent {
     pub client_ip: Option<String>,
 }
 
+/// A proxied request as it is written to the log.
+///
+/// [`From<ProxyEvent> for ProxyLogEntryResponse`] is what keeps this aligned
+/// with what the console reads back; see that impl before adding a field. A new
+/// field also needs a DuckDB column, or it is never persisted.
 #[derive(Clone, Serialize)]
 pub struct ProxyEvent {
     pub timestamp: DateTime<Utc>,
@@ -213,6 +218,10 @@ pub struct ProxyEvent {
     pub response_body_size: Option<i64>,
     pub error_message: Option<String>,
     pub client_ip: Option<String>,
+    /// Id the upstream assigned to this request, when it reports one. Quoting
+    /// it back is what makes a question about one call answerable on the
+    /// provider's side.
+    pub upstream_request_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -255,6 +264,9 @@ pub struct OverviewMetrics {
     pub token_dist: Vec<TokenDistEntry>,
 }
 
+/// One proxy log row as the console reads it. Mirrors [`ProxyEvent`] field for
+/// field, except that `timestamp` is epoch seconds here; converting between the
+/// two is what keeps them from drifting apart.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ProxyLogEntryResponse {
@@ -279,6 +291,40 @@ pub struct ProxyLogEntryResponse {
     /// Correlation id (from `x-request-id`); unique per request, usable as a
     /// stable row key on the client.
     pub request_id: String,
+    pub upstream_request_id: Option<String>,
+}
+
+/// The console reads back the record the proxy wrote, so the two shapes are
+/// the same thing at different stages.
+///
+/// The conversion is the point: a field added to one side and not the other
+/// fails to build here, instead of being written to the log and then quietly
+/// missing from the UI (or vice versa).
+impl From<ProxyEvent> for ProxyLogEntryResponse {
+    fn from(event: ProxyEvent) -> Self {
+        Self {
+            timestamp: event.timestamp.timestamp(),
+            api_key_name: event.api_key_name,
+            model_name: event.model_name,
+            provider_name: event.provider_name,
+            prompt_tokens: event.prompt_tokens,
+            completion_tokens: event.completion_tokens,
+            total_tokens: event.total_tokens,
+            cached_tokens: event.cached_tokens,
+            latency_ms: event.latency_ms,
+            status: event.status,
+            endpoint: event.endpoint,
+            is_streaming: event.is_streaming,
+            time_to_first_token_ms: event.time_to_first_token_ms,
+            upstream_model: event.upstream_model,
+            provider_type: event.provider_type,
+            response_body_size: event.response_body_size,
+            error_message: event.error_message,
+            client_ip: event.client_ip,
+            request_id: event.request_id,
+            upstream_request_id: event.upstream_request_id,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -288,6 +334,19 @@ pub struct PaginatedResponse<T: Serialize> {
     pub page: u64,
     pub per_page: u64,
 }
+
+/// Largest page the log list will return.
+pub(crate) const MAX_LOG_PER_PAGE: u64 = 100;
+
+/// Upper bound on the rows an OFFSET scan may skip.
+///
+/// `LIMIT ? OFFSET ?` still materializes every skipped row - measured at
+/// ~0.9s per 1M rows with DuckDB itself unoptimized - so an unbounded page
+/// request is a cheap way to pin an analytics worker and delay a concurrent
+/// `/api/stats` past its timeout. Older rows stay reachable through the date
+/// filters. Offsets are kept rather than keyset cursors because the logs UI
+/// needs page numbers and a total count, so this cap is what bounds the scan.
+pub(crate) const MAX_LOG_OFFSET_ROWS: u64 = 100_000;
 
 #[derive(Default)]
 pub struct ProxyLogQueryParams {
@@ -389,5 +448,31 @@ mod tests {
         ] {
             assert!(t.supports_endpoint(path), "{path} should be allowed");
         }
+    }
+
+    #[test]
+    fn proxy_log_entry_response_covers_every_event_field() {
+        // The conversion is the coupling that keeps the two shapes aligned;
+        // this asserts it maps rather than drops anything.
+        let event = crate::test_utils::make_proxy_event("gpt-4", "success", 7);
+        let response = ProxyLogEntryResponse::from(event.clone());
+        assert_eq!(response.timestamp, event.timestamp.timestamp());
+        assert_eq!(response.request_id, event.request_id);
+        assert_eq!(response.model_name, event.model_name);
+
+        let keys = |value: serde_json::Value| {
+            let mut keys: Vec<String> = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|k| k.to_string())
+                .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(
+            keys(serde_json::to_value(&event).unwrap()),
+            keys(serde_json::to_value(&response).unwrap())
+        );
     }
 }

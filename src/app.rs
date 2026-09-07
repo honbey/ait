@@ -1,11 +1,13 @@
 use std::net::IpAddr;
 
+use axum::{Json, http::StatusCode};
+
 use crate::config::ConfigApp;
 use crate::db::Database;
 use crate::db::logger::LogManager;
 use crate::db::{ApiKeyInfo, Model, Provider};
 use crate::dlp::DlpScanner;
-use crate::error::AppInitError;
+use crate::error::{AitError, AppInitError, internal_error, service_unavailable};
 use crate::middleware::CACHE_TTL;
 use crate::providers::UpstreamProvider;
 use chrono::{DateTime, Utc};
@@ -18,20 +20,212 @@ use tokio_util::sync::CancellationToken;
 pub(crate) type ModelCacheEntry = ((Model, Provider), Instant);
 type ProviderCacheEntry = (Arc<dyn UpstreamProvider>, Instant);
 
+/// Cache entries that know when they were written.
+///
+/// `insert_capped` is generic over the value type, so it cannot reach a
+/// timestamp on its own; the caches that go through it expose theirs here.
+pub(crate) trait TimestampedEntry {
+    fn inserted_at(&self) -> Instant;
+}
+
+impl TimestampedEntry for Instant {
+    fn inserted_at(&self) -> Instant {
+        *self
+    }
+}
+
+impl<T> TimestampedEntry for (T, Instant) {
+    fn inserted_at(&self) -> Instant {
+        self.1
+    }
+}
+
+/// The rendered `/v1/models` payload, reused until a provider or model changes.
+///
+/// That endpoint is the only one on the proxy path that reads SQLite on every
+/// call, so without this every client poll costs a blocking-pool slot and two
+/// queries for an answer that only changes when an admin edits something.
+#[derive(Clone)]
+pub struct ModelListCache {
+    built_at: Instant,
+    data: Arc<Vec<serde_json::Value>>,
+}
+
+/// Share of a full cache dropped in one eviction pass.
+///
+/// Shedding a batch amortises the eviction over this many insertions instead
+/// of paying for it on every single one.
+const EVICTION_BATCH_DIVISOR: usize = 16;
+
+/// Upper bound on how many entries one eviction pass looks at.
+///
+/// Keeps the cost off the caller's thread; see [`evict_oldest`]. Larger than
+/// any cache that holds useful entries, so in practice the sample is the
+/// whole map.
+const EVICTION_SAMPLE: usize = 64;
+
+/// Insert into a cache, evicting the oldest entries once the cap is reached.
+///
+/// Dropping the new entry instead would stop caching altogether: hot entries
+/// slide their timestamp on every hit (see `resolve_model_and_provider`), so
+/// they never age out during cleanup and the cache stays pinned at the cap
+/// forever.
+///
+/// `DashMap::len` is approximate under concurrency, so a cache stays bounded
+/// within a small multiple of `cache_max_entries`.
+///
+/// Shared by the api key cache, the model cache and the negative model cache
+/// (keys come from request bodies and are therefore attacker-controlled), the
+/// provider cache and the pinned SSRF client cache, so all five enforce the
+/// cap.
+pub(crate) fn insert_capped<V: TimestampedEntry>(
+    map: &DashMap<String, V>,
+    key: &str,
+    entry: V,
+    max_entries: usize,
+) {
+    if max_entries == 0 {
+        return;
+    }
+    // Refreshing an existing key must not count against the cap.
+    if map.contains_key(key) {
+        map.insert(key.to_string(), entry);
+        return;
+    }
+    if map.len() >= max_entries {
+        // Leave one entry behind - emptying the map would throw away the
+        // cache a caller is trying to populate - unless the cap is one, where
+        // the incoming entry has to replace the only one there and keeping
+        // one back is what would break the cap.
+        let keep = usize::from(max_entries > 1);
+        evict_oldest(map, (max_entries / EVICTION_BATCH_DIVISOR).max(1), keep);
+    }
+    map.insert(key.to_string(), entry);
+}
+
+/// Drop the `count` oldest entries of `map`.
+///
+/// `select_nth_unstable` partitions in linear time rather than sorting the
+/// whole map. The key list is collected and the iterator dropped before any
+/// `remove`: `DashMap`'s shard locks are not reentrant, so removing while an
+/// iterator guard is alive would deadlock.
+/// `keep` is how many entries must survive the pass: one for any cap worth
+/// having, and zero when the cap is one (see [`insert_capped`]).
+fn evict_oldest<V: TimestampedEntry>(map: &DashMap<String, V>, count: usize, keep: usize) {
+    // A bounded sample rather than the whole map: this runs synchronously on
+    // whichever thread called `insert_capped`, and on the proxy hot path that
+    // is a tokio worker, not the blocking pool. Walking every entry would put
+    // an O(n) scan there, growing with the very cap that is meant to bound
+    // the cache.
+    //
+    // Which entries land in the sample follows DashMap's iteration order, so
+    // this sheds old-ish entries rather than the oldest. Eviction is a
+    // heuristic either way, and below `EVICTION_SAMPLE` entries the sample is
+    // the whole map and the choice is exact.
+    let mut sample: Vec<(Instant, String)> = map
+        .iter()
+        .take(EVICTION_SAMPLE)
+        .map(|e| (e.value().inserted_at(), e.key().clone()))
+        .collect();
+    if sample.is_empty() {
+        return;
+    }
+    let count = count.min(sample.len().saturating_sub(keep));
+    if count == 0 {
+        return;
+    }
+    // `select_nth_unstable` partitions in linear time rather than sorting.
+    // The key list is collected and the iterator dropped before any `remove`:
+    // `DashMap`'s shard locks are not reentrant, so removing while an
+    // iterator guard is alive would deadlock.
+    sample.select_nth_unstable(count - 1);
+    sample.truncate(count);
+    for (_, key) in sample {
+        map.remove(&key);
+    }
+}
+
 /// Negative-cache entries (unknown models and invalid API keys) expire fast
 /// and never slide, so spraying bogus names or tokens cannot grow the caches
 /// that hold useful entries.
 pub(crate) const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 
-/// Cap on concurrent uncached API-key lookups. Each one occupies a
-/// `spawn_blocking` thread and a SQLite connection, so an unbounded flood of
-/// distinct invalid tokens would starve every other DB operation. Cached hits
-/// (valid or already-rejected tokens) never reach this gate.
-const MAX_CONCURRENT_AUTH_LOOKUPS: usize = 64;
+/// Share of the blocking pool that each of the two proxy gates may occupy.
+///
+/// The pool is shared: the auth gate, the model gate, the admin gate, and
+/// whatever is left for `tokio::fs` reads of the static bundle and for
+/// `lookup_host`'s DNS resolution. A gate wider than its share buys no
+/// concurrency - the excess waits in `spawn_blocking`'s queue, and
+/// `run_blocking` starts its 30s deadline when a call joins that queue, so
+/// extra width turns queueing into 500s rather than into backpressure.
+const PROXY_GATE_POOL_DIVISOR: usize = 4;
+
+/// How far a gate may exceed the connections that serve it.
+///
+/// Some queueing absorbs a burst. Past this, the extra callers are only
+/// parking a blocking thread on a `Mutex<Connection>` - which is the thing
+/// sizing the pool was meant to avoid - so widening further costs a thread
+/// and buys nothing.
+const GATE_CONNECTION_SLACK: usize = 2;
+
+/// The admin gate is half a proxy gate.
+///
+/// It serves a person at a console, where a little queueing is invisible,
+/// while the proxy path is on the critical path for every completion.
+const ADMIN_GATE_DIVISOR: usize = 2;
+
+/// Connections a DB call can end up waiting on: the reader pool plus the
+/// single writer.
+///
+/// Named because both `AppState::new` and the test state derive gate widths
+/// from it, and a `Database` with more than one writer would have to change
+/// both.
+pub(crate) fn sqlite_conns(config: &ConfigApp) -> usize {
+    config.database.reader_pool_size + 1
+}
+
+/// Widths of the admin and proxy gates, as `(proxy, admin)`.
+///
+/// Derived rather than fixed: both inputs are what actually bounds a DB call -
+/// the blocking thread that carries it and the SQLite connection it waits on -
+/// so the gates follow a deployment that changes either.
+pub(crate) fn gate_widths(blocking_pool: usize, sqlite_conns: usize) -> (usize, usize) {
+    let proxy = (blocking_pool / PROXY_GATE_POOL_DIVISOR)
+        .min(sqlite_conns.saturating_mul(GATE_CONNECTION_SLACK))
+        .max(1);
+    let admin = (proxy / ADMIN_GATE_DIVISOR).max(1);
+    (proxy, admin)
+}
+
+/// How long a caller waits for a gate before being told to retry.
+///
+/// A permit is only ever held across a `run_blocking` call, which its own 30s
+/// deadline bounds. Waiting longer than this therefore means the gate is
+/// saturated, and a caller that waited 30s for a slot only to spend another
+/// 30s inside it is worse off than one told to retry now.
+pub(crate) const GATE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Take a gate permit, giving up rather than queueing indefinitely.
+pub(crate) async fn acquire_gate(
+    gate: &Arc<tokio::sync::Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, (StatusCode, Json<AitError>)> {
+    match tokio::time::timeout(GATE_ACQUIRE_TIMEOUT, gate.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        // A closed semaphore is a bug, not load: the gates live in AppState
+        // and are never closed.
+        Ok(Err(_)) => Err(internal_error("gate closed")),
+        Err(_) => Err(service_unavailable("server busy, retry shortly")),
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
-    pub config: ConfigApp,
+    /// `Arc` because the axum `State` extractor clones `AppState` on every
+    /// request — and the proxy path clones it up to four times (two
+    /// middlewares, the handler, and `proxy_non_streamed`). `ConfigApp` carries
+    /// four `Vec`s, a `HashMap` and a dozen `String`s that would otherwise be
+    /// reallocated in full on each of those clones.
+    pub config: Arc<ConfigApp>,
     pub db: Arc<Database>,
     pub http_client: reqwest::Client,
     pub log_manager: LogManager,
@@ -44,7 +238,7 @@ pub struct AppState {
     /// legitimate keys were cached and every request fell through to the
     /// single SQLite connection.
     pub negative_key_cache: Arc<DashMap<String, Instant>>,
-    /// Bounds concurrent uncached key lookups; see [`MAX_CONCURRENT_AUTH_LOOKUPS`].
+    /// Bounds concurrent uncached key lookups; see [`gate_widths`].
     pub auth_lookup_permits: Arc<tokio::sync::Semaphore>,
     pub model_cache: Arc<DashMap<String, ModelCacheEntry>>,
     /// Model names known to be unresolvable. Attacker-controlled and kept
@@ -53,7 +247,20 @@ pub struct AppState {
     /// which valid models were no longer cached either and every proxy request
     /// fell through to a `spawn_blocking` DB lookup.
     pub negative_model_cache: Arc<DashMap<String, Instant>>,
+    /// Bounds concurrent uncached model lookups; see [`gate_widths`].
+    pub model_lookup_permits: Arc<tokio::sync::Semaphore>,
+    /// Separate gate for `/v1/models`, which reads SQLite on every request and
+    /// has no negative cache to fall back on. Same width as
+    /// `model_lookup_permits`, but a distinct one: sharing let a burst of list
+    /// calls consume the gate that per-completion model resolution needs.
+    pub model_list_permits: Arc<tokio::sync::Semaphore>,
+    /// Bounds concurrent admin DB calls; see [`gate_widths`].
+    pub admin_db_permits: Arc<tokio::sync::Semaphore>,
     pub provider_cache: Arc<DashMap<String, ProviderCacheEntry>>,
+    /// Rendered `/v1/models` response; see [`ModelListCache`]. Guarded by a
+    /// plain `Mutex` because the critical section is a clone or an assignment
+    /// — it never waits on IO, so it cannot stall a worker thread.
+    pub model_list_cache: Arc<std::sync::Mutex<Option<ModelListCache>>>,
     pub ssrf_dns_cache: Arc<DashMap<String, (Vec<IpAddr>, Instant)>>,
     /// Per `host:port` clients whose DNS is pinned to SSRF-verified IPs
     /// (see `ssrf::pinned_client`). Bounded by the configured provider hosts.
@@ -62,11 +269,51 @@ pub struct AppState {
     /// before the bump read a row that may no longer be current, so it must
     /// not cache what it found - see `auth_middleware`.
     pub key_revision: Arc<AtomicU64>,
-    pub dlp: DlpScanner,
+    /// `Arc` for the same reason as `config`: `DlpScanner` owns an
+    /// `AhoCorasick` automaton whose deep copy per request would dwarf every
+    /// other field combined.
+    pub dlp: Arc<DlpScanner>,
 }
 
 impl AppState {
-    pub fn new(config: ConfigApp) -> Result<Self, AppInitError> {
+    /// The cached `/v1/models` payload, when one was built recently enough.
+    pub fn cached_model_list(&self) -> Option<Arc<Vec<serde_json::Value>>> {
+        let guard = self
+            .model_list_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|c| c.built_at.elapsed() < CACHE_TTL)
+            .map(|c| c.data.clone())
+    }
+
+    pub fn cache_model_list(&self, data: Arc<Vec<serde_json::Value>>) {
+        if let Ok(mut guard) = self.model_list_cache.lock() {
+            *guard = Some(ModelListCache {
+                built_at: Instant::now(),
+                data,
+            });
+        }
+    }
+
+    /// Drop the cached `/v1/models` payload.
+    ///
+    /// Every handler that creates, updates or deletes a provider or a model
+    /// calls this: the list is derived from both tables, so any of those edits
+    /// can change what the endpoint has to return.
+    pub fn invalidate_model_list(&self) {
+        if let Ok(mut guard) = self.model_list_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Build the state.
+    ///
+    /// `blocking_pool` is the size the runtime was built with: every gate is
+    /// capped at its share of that pool, so the gates and the pool cannot
+    /// disagree about how much concurrency exists. See [`GATE_POOL_DIVISOR`].
+    pub fn new(config: ConfigApp, blocking_pool: usize) -> Result<Self, AppInitError> {
         if !config.auth.enabled {
             tracing::warn!(
                 "Authentication is disabled — proxy requests will have full access. \
@@ -81,6 +328,10 @@ impl AppState {
         // Created up front so every background task can subscribe to it; the
         // same instance ends up in AppState at the end.
         let shutdown_token = CancellationToken::new();
+
+        // What every DB call ultimately waits on. Passed to `gate_widths` so a
+        // deployment that widens either this or the pool widens its gates.
+        let (proxy_gate, admin_gate) = gate_widths(blocking_pool, sqlite_conns(&config));
 
         let db = Arc::new(
             Database::new(&config.database.path, config.database.reader_pool_size)
@@ -109,22 +360,25 @@ impl AppState {
         let ssrf_dns_cache: Arc<DashMap<String, (Vec<IpAddr>, Instant)>> = Arc::new(DashMap::new());
         let pinned_clients: Arc<DashMap<String, (reqwest::Client, Instant)>> =
             Arc::new(DashMap::new());
-        let dlp = DlpScanner::new(&config.security.dlp);
+        let model_list_cache = Arc::new(std::sync::Mutex::new(None));
+        let dlp = DlpScanner::new(&config.security.dlp).map_err(AppInitError::Dlp)?;
         spawn_caches_cleanup(
-            api_key_cache.clone(),
-            negative_key_cache.clone(),
-            model_cache.clone(),
-            negative_model_cache.clone(),
-            provider_cache.clone(),
-            ssrf_dns_cache.clone(),
-            pinned_clients.clone(),
+            CacheSet {
+                api_key: api_key_cache.clone(),
+                negative_key: negative_key_cache.clone(),
+                model: model_cache.clone(),
+                negative_model: negative_model_cache.clone(),
+                provider: provider_cache.clone(),
+                ssrf_dns: ssrf_dns_cache.clone(),
+                pinned_clients: pinned_clients.clone(),
+            },
             shutdown_token.clone(),
             config.server.cache_cleanup_interval_secs,
             config.server.cache_max_entries as usize,
         );
 
         Ok(Self {
-            config,
+            config: Arc::new(config),
             db,
             http_client,
             log_manager,
@@ -132,14 +386,18 @@ impl AppState {
             shutdown_token,
             api_key_cache,
             negative_key_cache,
-            auth_lookup_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_AUTH_LOOKUPS)),
+            auth_lookup_permits: Arc::new(tokio::sync::Semaphore::new(proxy_gate)),
+            model_lookup_permits: Arc::new(tokio::sync::Semaphore::new(proxy_gate)),
+            model_list_permits: Arc::new(tokio::sync::Semaphore::new(proxy_gate)),
+            admin_db_permits: Arc::new(tokio::sync::Semaphore::new(admin_gate)),
             model_cache,
             negative_model_cache,
             provider_cache,
+            model_list_cache,
             ssrf_dns_cache,
             pinned_clients,
             key_revision: Arc::new(AtomicU64::new(0)),
-            dlp,
+            dlp: Arc::new(dlp),
         })
     }
 }
@@ -149,15 +407,20 @@ impl AppState {
 /// Covers api_key, model, provider, and SSRF DNS caches in one task.
 /// Note: `max_entries` is only a soft threshold here; the model cache also
 /// enforces it as a hard cap at insertion time (see insert_model_cache).
-#[allow(clippy::too_many_arguments)]
-fn spawn_caches_cleanup(
-    api_key_cache: Arc<DashMap<String, (ApiKeyInfo, Instant)>>,
-    negative_key_cache: Arc<DashMap<String, Instant>>,
-    model_cache: Arc<DashMap<String, ModelCacheEntry>>,
-    negative_model_cache: Arc<DashMap<String, Instant>>,
-    provider_cache: Arc<DashMap<String, ProviderCacheEntry>>,
-    ssrf_dns_cache: Arc<DashMap<String, (Vec<IpAddr>, Instant)>>,
+/// Every bounded in-memory cache, in one place so the cleanup task does not
+/// carry eleven positional arguments.
+struct CacheSet {
+    api_key: Arc<DashMap<String, (ApiKeyInfo, Instant)>>,
+    negative_key: Arc<DashMap<String, Instant>>,
+    model: Arc<DashMap<String, ModelCacheEntry>>,
+    negative_model: Arc<DashMap<String, Instant>>,
+    provider: Arc<DashMap<String, ProviderCacheEntry>>,
+    ssrf_dns: Arc<DashMap<String, (Vec<IpAddr>, Instant)>>,
     pinned_clients: Arc<DashMap<String, (reqwest::Client, Instant)>>,
+}
+
+fn spawn_caches_cleanup(
+    caches: CacheSet,
     shutdown: CancellationToken,
     interval_secs: u64,
     max_entries: usize,
@@ -168,27 +431,46 @@ fn spawn_caches_cleanup(
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = interval.tick() => {
-                    let caches = (
-                        api_key_cache.clone(),
-                        model_cache.clone(),
-                        provider_cache.clone(),
-                        ssrf_dns_cache.clone(),
-                    );
+                    let swept = CacheSet {
+                        api_key: caches.api_key.clone(),
+                        negative_key: caches.negative_key.clone(),
+                        model: caches.model.clone(),
+                        negative_model: caches.negative_model.clone(),
+                        provider: caches.provider.clone(),
+                        ssrf_dns: caches.ssrf_dns.clone(),
+                        pinned_clients: caches.pinned_clients.clone(),
+                    };
+                    // Every sweep runs on the blocking pool, the retaining ones
+                    // included: `retain` drops what it removes, and dropping a
+                    // pinned SSRF client closes its connection pool. Doing that
+                    // on a tokio worker would stall in-flight proxy streams.
                     if let Err(e) = crate::run_blocking(move || {
-                        cleanup_caches(&caches.0, &caches.1, &caches.2, &caches.3, max_entries)
+                        cleanup_caches(
+                            &swept.api_key,
+                            &swept.model,
+                            &swept.provider,
+                            &swept.ssrf_dns,
+                            max_entries,
+                        );
+                        // Negative key entries are bounded and short-lived; the
+                        // short TTL is what keeps a token flood from pinning
+                        // hashes long after the token stops being offered.
+                        swept
+                            .negative_key
+                            .retain(|_, v| v.elapsed() < NEGATIVE_CACHE_TTL);
+                        // Same for unknown model names: the short TTL bounds
+                        // how long a spray of bogus names occupies a slot.
+                        swept
+                            .negative_model
+                            .retain(|_, v| v.elapsed() < NEGATIVE_CACHE_TTL);
+                        // Drop pinned SSRF clients past TTL so deleted providers
+                        // and changed DNS release their pooled connections.
+                        swept
+                            .pinned_clients
+                            .retain(|_, v| v.1.elapsed() < CACHE_TTL);
                     }).await {
                         tracing::warn!("Cache cleanup error: {e}");
                     }
-                    // Negative key entries are bounded and short-lived; the
-                    // short TTL is what keeps a token flood from pinning hashes
-                    // long after the token stops being offered.
-                    negative_key_cache.retain(|_, v| v.elapsed() < NEGATIVE_CACHE_TTL);
-                    // Same for unknown model names: the short TTL bounds how
-                    // long a spray of bogus names occupies a slot.
-                    negative_model_cache.retain(|_, v| v.elapsed() < NEGATIVE_CACHE_TTL);
-                    // Drop pinned SSRF clients past TTL so deleted providers and
-                    // changed DNS eventually release their pooled connections.
-                    pinned_clients.retain(|_, v| v.1.elapsed() < CACHE_TTL);
                 }
             }
         }
@@ -197,9 +479,8 @@ fn spawn_caches_cleanup(
 
 /// Evict expired in-memory cache entries. Extracted from the cleanup task so
 /// tests can exercise the retain patterns without a running background task.
-/// Note: `max_entries` is only a soft threshold here; the model cache also
-/// enforces it as a hard cap at insertion time (see insert_model_cache).
-#[allow(clippy::too_many_arguments)]
+/// Note: `max_entries` is only a soft threshold here; every cache also
+/// enforces it as a hard cap at insertion time (see `insert_capped`).
 pub(crate) fn cleanup_caches(
     api_key_cache: &DashMap<String, (ApiKeyInfo, Instant)>,
     model_cache: &DashMap<String, ModelCacheEntry>,
@@ -244,20 +525,20 @@ mod tests {
 
     use crate::test_utils::{assert_no_deadlock, create_test_model, create_test_provider};
 
-    struct MockProvider;
+    struct MockProvider {
+        core: crate::providers::ProviderCore,
+    }
 
-    #[async_trait::async_trait]
     impl UpstreamProvider for MockProvider {
-        async fn build_request(
-            &self,
-            _client: &reqwest::Client,
-            _body: serde_json::Value,
-            _stream: bool,
-            _upstream_model: &str,
-            _upstream_path: &str,
-        ) -> Result<reqwest::Request, String> {
-            Err("mock provider is not usable".to_string())
+        fn core(&self) -> &crate::providers::ProviderCore {
+            &self.core
         }
+    }
+
+    fn mock_provider() -> Arc<MockProvider> {
+        Arc::new(MockProvider {
+            core: crate::test_utils::test_provider_core(),
+        })
     }
 
     fn test_api_key_info() -> ApiKeyInfo {
@@ -319,7 +600,7 @@ mod tests {
         );
         let model = create_test_model("m1", "p1");
         model_cache.insert("m1".to_string(), ((model, provider), fresh()));
-        provider_cache.insert("p1".to_string(), (Arc::new(MockProvider), fresh()));
+        provider_cache.insert("p1".to_string(), (mock_provider(), fresh()));
         ssrf_cache.insert(
             "host1".to_string(),
             (vec!["1.2.3.4".parse().unwrap()], fresh()),
@@ -339,6 +620,70 @@ mod tests {
         assert!(model_cache.is_empty());
         assert!(provider_cache.is_empty());
         assert!(!ssrf_cache.is_empty());
+    }
+
+    #[test]
+    fn gate_widths_follow_the_tighter_of_pool_and_connections() {
+        // Default deployment: pool 64, four readers plus the writer. The
+        // connection bound (10) is tighter than the pool share (16).
+        assert_eq!(gate_widths(64, 5), (10, 5));
+        // A wider reader pool lifts that bound until the pool share takes
+        // over - so raising `reader_pool_size` really does widen the gates.
+        assert_eq!(gate_widths(64, 33), (16, 8));
+        // Degenerate inputs still admit one caller.
+        assert_eq!(gate_widths(0, 0), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn saturated_gate_returns_503_instead_of_hanging() {
+        // The one externally visible behaviour: a saturated gate used to queue
+        // until run_blocking's 30s deadline fired, which reads as a hung
+        // request rather than a retryable one.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = gate.clone().acquire_owned().await.unwrap();
+
+        let start = Instant::now();
+        let err = acquire_gate(&gate).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(start.elapsed() < GATE_ACQUIRE_TIMEOUT + Duration::from_secs(1));
+
+        drop(held);
+    }
+
+    #[test]
+    fn insert_capped_holds_a_cap_of_one() {
+        // With nowhere to keep an entry, the incoming one has to replace the
+        // only one there - otherwise the map settles at two and the cap means
+        // nothing.
+        let map: DashMap<String, Instant> = DashMap::new();
+        let start = Instant::now();
+        for i in 0..4 {
+            insert_capped(
+                &map,
+                &format!("m{i}"),
+                start + Duration::from_secs(i as u64),
+                1,
+            );
+        }
+        assert_eq!(map.len(), 1, "a cap of one leaves nothing to keep");
+    }
+
+    #[test]
+    fn eviction_holds_the_cap_past_the_sample_size() {
+        // The sample bounds the work, not the effect: with a cap above
+        // `EVICTION_SAMPLE` an eviction pass only sees part of the map, and
+        // the cache must still stay under its cap.
+        let map: DashMap<String, Instant> = DashMap::new();
+        let start = Instant::now();
+        for i in 0..512 {
+            insert_capped(
+                &map,
+                &format!("m{i}"),
+                start + Duration::from_secs(i as u64),
+                128,
+            );
+        }
+        assert!(map.len() <= 128, "cache grew past its cap: {}", map.len());
     }
 
     #[test]
@@ -378,8 +723,8 @@ mod tests {
                 fresh(),
             ),
         );
-        provider_cache.insert("p-old".to_string(), (Arc::new(MockProvider), stale()));
-        provider_cache.insert("p-new".to_string(), (Arc::new(MockProvider), fresh()));
+        provider_cache.insert("p-old".to_string(), (mock_provider(), stale()));
+        provider_cache.insert("p-new".to_string(), (mock_provider(), fresh()));
         ssrf_cache.insert(
             "d-old".to_string(),
             (vec!["1.2.3.4".parse().unwrap()], stale()),
@@ -446,7 +791,7 @@ mod tests {
                 mid_old,
             ),
         );
-        provider_cache.insert("p0".to_string(), (Arc::new(MockProvider), mid_old));
+        provider_cache.insert("p0".to_string(), (mock_provider(), mid_old));
         ssrf_cache.insert(
             "d0".to_string(),
             (vec!["1.2.3.4".parse().unwrap()], mid_old),
@@ -520,7 +865,7 @@ mod tests {
                         let key = format!("w{i}");
                         api_key_cache.insert(key.clone(), (test_api_key_info(), fresh()));
                         model_cache.insert(key.clone(), (test_entry(), fresh()));
-                        provider_cache.insert(key.clone(), (Arc::new(MockProvider), fresh()));
+                        provider_cache.insert(key.clone(), (mock_provider(), fresh()));
                         ssrf_cache.insert(key.clone(), (vec!["1.2.3.4".parse().unwrap()], fresh()));
                         api_key_cache.remove(&key);
                     }
@@ -599,7 +944,12 @@ mod tests {
         let log_path = dir.path().join("test.duckdb");
         let config =
             crate::test_utils::test_config(db_path.to_str().unwrap(), log_path.to_str().unwrap());
-        let state = AppState::new(config).unwrap();
+        // 64 is the pool in `main`, 4 readers + 1 writer the connections:
+        // the gates are what this asserts.
+        let state = AppState::new(config, 64).unwrap();
+        assert_eq!(state.auth_lookup_permits.available_permits(), 10);
+        assert_eq!(state.model_lookup_permits.available_permits(), 10);
+        assert_eq!(state.admin_db_permits.available_permits(), 5);
         assert!(state.config.auth.enabled);
         assert!(state.api_key_cache.is_empty());
         assert!(state.negative_key_cache.is_empty());

@@ -66,6 +66,26 @@ fn to_storage(e: rusqlite::Error) -> DbError {
     DbError::Storage(e.to_string())
 }
 
+/// A row that is simply absent, as opposed to a query that failed: every
+/// lookup splits these the same way, and getting it wrong turns a driver
+/// error into a 404.
+fn optional_row<T>(result: rusqlite::Result<T>) -> Result<Option<T>, DbError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(to_storage(e)),
+    }
+}
+
+/// Same split, for lookups whose row must exist.
+fn required_row<T>(result: rusqlite::Result<T>, not_found: String) -> Result<T, DbError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Err(DbError::NotFound(not_found)),
+        Err(e) => Err(to_storage(e)),
+    }
+}
+
 fn row_to_provider(row: &Row) -> rusqlite::Result<Provider> {
     Ok(Provider {
         id: row.get(0)?,
@@ -147,7 +167,10 @@ fn create_tables(conn: &Connection) -> Result<(), DbError> {
             updated_at INTEGER NOT NULL,
             expires_at INTEGER
         );
-        CREATE INDEX IF NOT EXISTS idx_apikeys_id ON api_keys(id);",
+        -- `id` is the PRIMARY KEY, which SQLite already indexes; earlier
+        -- versions created this one, so drop it rather than keep paying for it
+        -- on every key write.
+        DROP INDEX IF EXISTS idx_apikeys_id;",
     )
     .map_err(to_storage)
 }
@@ -206,7 +229,10 @@ impl Database {
         )?;
         create_tables(&writer)?;
 
-        let readers: Vec<Connection> = (0..reader_pool_size)
+        // `.max(1)` because an empty pool makes `lock_reader` divide by zero
+        // on the first read. Config rejects 0, but this is a public
+        // constructor and the failure would be a panic, not an error.
+        let readers: Vec<Connection> = (0..reader_pool_size.max(1))
             .map(
                 |_| -> Result<Connection, Box<dyn std::error::Error + Send + Sync>> {
                     let conn = Connection::open(path)?;
@@ -249,6 +275,63 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::new(dir.path().join("a.db").to_str().unwrap(), 1).unwrap();
         assert_eq!(db.readers.len(), 1);
+    }
+
+    #[test]
+    fn a_zero_reader_pool_falls_back_to_one() {
+        // Config rejects 0, but `Database::new` is public and an empty pool
+        // would panic on the first read rather than fail at construction.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(dir.path().join("a.db").to_str().unwrap(), 0).unwrap();
+        assert_eq!(db.readers.len(), 1);
+    }
+
+    #[test]
+    fn a_second_provider_with_the_same_name_is_refused() {
+        let (db, _dir) = setup();
+        let provider = crate::test_utils::create_test_provider(
+            "p1",
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+        );
+        db.insert_provider(provider.clone()).unwrap();
+
+        // The duplicate check runs before the insert, so this is a Duplicate
+        // rather than the storage error a repeated primary key would give.
+        let error = db.insert_provider(provider).unwrap_err();
+        assert!(
+            matches!(error, DbError::Duplicate(_)),
+            "a repeated name must report Duplicate, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn update_model_rejects_a_provider_that_does_not_exist() {
+        let (db, _dir) = setup();
+        db.insert_provider(crate::test_utils::create_test_provider(
+            "p1",
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+        ))
+        .unwrap();
+        db.insert_model(crate::test_utils::create_test_model("m1", "p1"))
+            .unwrap();
+
+        // Without the check this reaches the UPDATE and trips the foreign
+        // key, surfacing as a storage error that names neither the model nor
+        // what is missing.
+        let error = db
+            .update_model(&crate::db::models::ModelUpdate {
+                name: "m1".to_string(),
+                provider_id: Some("no-such-provider".to_string()),
+                upstream_model: None,
+                enabled: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, DbError::NotFound(_)),
+            "a missing provider must report NotFound, got {error:?}"
+        );
     }
 
     #[test]

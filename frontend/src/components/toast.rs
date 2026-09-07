@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use reactive_graph::traits::IsDisposed;
 
 static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -63,7 +64,13 @@ impl ToastManager {
         let toasts = self.toasts;
         spawn_local(async move {
             TimeoutFuture::new(5000).await;
-            toasts.update(|t| t.retain(|toast| toast.id != id));
+            // The manager is created at the root and outlives every caller
+            // today, but it is a plain signal: writing to one whose owner is
+            // gone is a panic, and this timer is the one place that can
+            // outlive whatever pushed the toast.
+            if !toasts.is_disposed() {
+                toasts.update(|t| t.retain(|toast| toast.id != id));
+            }
         });
     }
 

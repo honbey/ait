@@ -8,7 +8,10 @@ use rusqlite::{TransactionBehavior, params};
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{Database, DbError, Provider, ProviderUpdate, row_to_provider, to_storage};
+use super::{
+    Database, DbError, Provider, ProviderUpdate, optional_row, required_row, row_to_provider,
+    to_storage,
+};
 
 impl Database {
     pub fn insert_provider(&self, mut provider: Provider) -> Result<Provider, DbError> {
@@ -19,8 +22,30 @@ impl Database {
         provider.created_at = now;
         provider.updated_at = now;
 
-        let conn = self.lock_writer();
-        conn.execute(
+        let mut conn = self.lock_writer();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(to_storage)?;
+
+        // Models refuse a duplicate name; providers never did, and two sharing
+        // one are indistinguishable in the console and in the request log.
+        // Checked rather than left to a unique index, which only databases
+        // created after it was added would carry.
+        let name_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM providers WHERE name = ?1)",
+                params![provider.name],
+                |row| row.get(0),
+            )
+            .map_err(to_storage)?;
+        if name_exists {
+            return Err(DbError::Duplicate(format!(
+                "Provider '{}' already exists",
+                provider.name
+            )));
+        }
+
+        tx.execute(
             "INSERT INTO providers (id, name, type, base_url, api_key, enabled, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -35,6 +60,7 @@ impl Database {
             ],
         )
         .map_err(to_storage)?;
+        tx.commit().map_err(to_storage)?;
 
         Ok(provider)
     }
@@ -48,24 +74,15 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(to_storage)?;
 
-        let mut provider = {
-            let result = tx.query_row(
+        let mut provider = required_row(
+            tx.query_row(
                 "SELECT id, name, type, base_url, api_key, enabled, created_at, updated_at
                  FROM providers WHERE id = ?1",
                 params![updates.id],
                 row_to_provider,
-            );
-            match result {
-                Ok(p) => p,
-                Err(rusqlite::Error::QueryReturnedNoRows) => {
-                    return Err(DbError::NotFound(format!(
-                        "Provider '{}' not found",
-                        updates.id
-                    )));
-                }
-                Err(e) => return Err(DbError::Storage(e.to_string())),
-            }
-        };
+            ),
+            format!("Provider '{}' not found", updates.id),
+        )?;
 
         if let Some(name) = &updates.name {
             provider.name = name.clone();
@@ -115,17 +132,12 @@ impl Database {
 
     pub fn get_provider(&self, id: &str) -> Result<Option<Provider>, DbError> {
         let conn = self.lock_reader();
-        let result = conn.query_row(
+        optional_row(conn.query_row(
             "SELECT id, name, type, base_url, api_key, enabled, created_at, updated_at
              FROM providers WHERE id = ?1",
             params![id],
             row_to_provider,
-        );
-        match result {
-            Ok(p) => Ok(Some(p)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(DbError::Storage(e.to_string())),
-        }
+        ))
     }
 
     pub fn count_providers(&self) -> Result<usize, DbError> {

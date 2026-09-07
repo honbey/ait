@@ -153,80 +153,65 @@ pub fn Overview() -> impl IntoView {
 
     let (start_ts, set_start_ts) = signal(default_start);
     let (end_ts, set_end_ts) = signal(default_end);
-    let (start_dirty, set_start_dirty) = signal(false);
-    let (end_dirty, set_end_dirty) = signal(false);
-    let (force_refresh, set_force_refresh) = signal(false);
     let (left_tab, set_left_tab) = signal(0usize);
     let (right_tab, set_right_tab) = signal(0usize);
 
+    /// The range the dashboard is showing, and whether the pull has to bypass
+    /// the response cache.
+    ///
+    /// Every re-run of the resource below is an explicit user action - a new
+    /// range, the refresh button, a retry - so `force` only has to start out
+    /// false, for the first pull after the page is mounted, and can stay set
+    /// afterwards. The reset used to happen inside the future, which left the
+    /// flag owned by two execution contexts and let a retry be served from the
+    /// cache instead of refetching.
+    #[derive(Clone, Copy)]
+    struct AppliedRange {
+        start: i64,
+        end: i64,
+        force: bool,
+    }
+    let applied = RwSignal::new(AppliedRange {
+        start: default_start,
+        end: default_end,
+        force: false,
+    });
+
     let overview_resource: LocalResource<Result<api::OverviewStats, api::ApiError>> =
         LocalResource::new(move || {
-            let s = start_ts.get_untracked();
-            let e = end_ts.get_untracked();
-            let force = force_refresh.get_untracked();
-            async move {
-                let result = api::fetch_overview_stats(s, e, force).await;
-                // One-shot flag: later refetches go through the response cache
-                // again unless the user asks for a fresh pull.
-                set_force_refresh.set(false);
-                result
-            }
+            let range = applied.get();
+            async move { api::fetch_overview_stats(range.start, range.end, range.force).await }
         });
 
-    let try_refetch = move || {
-        // Either boundary alone is enough to refresh; requiring both would
-        // silently drop the change when only one date input is edited.
-        if start_dirty.get_untracked() || end_dirty.get_untracked() {
-            let now = now_timestamp();
-            let (start, end) = clamp_range(start_ts.get_untracked(), end_ts.get_untracked(), now);
-            set_start_ts.set(start);
-            set_end_ts.set(end);
-            set_start_dirty.set(false);
-            set_end_dirty.set(false);
-            set_force_refresh.set(true);
-            overview_resource.refetch();
-        }
-    };
-
-    let set_range = move |start: i64, end: i64| {
+    // Clamp the range, mirror it into the date inputs and pull it.
+    let apply_range = move |start: i64, end: i64| {
         let now = now_timestamp();
         let (start, end) = clamp_range(start, end, now);
         set_start_ts.set(start);
         set_end_ts.set(end);
-        set_start_dirty.set(false);
-        set_end_dirty.set(false);
-        set_force_refresh.set(true);
-        overview_resource.refetch();
-    };
-
-    let refresh = move || {
-        let now = now_timestamp();
-        let (start, end) = clamp_range(start_ts.get_untracked(), end_ts.get_untracked(), now);
-        set_start_ts.set(start);
-        set_end_ts.set(end);
-        set_start_dirty.set(false);
-        set_end_dirty.set(false);
-        set_force_refresh.set(true);
-        overview_resource.refetch();
+        applied.set(AppliedRange {
+            start,
+            end,
+            force: true,
+        });
     };
 
     let on_start_date = move |ev: leptos::ev::Event| {
         let val = event_target_value(&ev);
         if let Some(ts) = date_str_to_ts(&val) {
-            set_start_ts.set(ts);
-            set_start_dirty.set(true);
-            try_refetch();
+            apply_range(ts, end_ts.get_untracked());
         }
     };
 
     let on_end_date = move |ev: leptos::ev::Event| {
         let val = event_target_value(&ev);
         if let Some(ts) = date_str_to_ts(&val) {
-            set_end_ts.set(ts);
-            set_end_dirty.set(true);
-            try_refetch();
+            apply_range(start_ts.get_untracked(), ts);
         }
     };
+
+    // Re-pull the range that is already applied.
+    let refresh = move || apply_range(start_ts.get_untracked(), end_ts.get_untracked());
 
     // Daily buckets are computed once each and shared by the axis/line memos
     // below; `fill_daily_range` walks every day (one JS Date per bucket), so
@@ -343,7 +328,7 @@ pub fn Overview() -> impl IntoView {
                     <ErrorCard
                         message=e.message.clone()
                         request_id=e.request_id.clone()
-                        on_retry=Box::new(move || overview_resource.refetch())
+                        on_retry=Box::new(refresh)
                     />
                 }
             }
@@ -436,7 +421,7 @@ pub fn Overview() -> impl IntoView {
                         on:click=move |_| {
                             let now = now_timestamp();
                             let today = midnight_ts(now);
-                            set_range(today - 6 * 86400, now);
+                            apply_range(today - 6 * 86400, now);
                         }
                     >
                         {t!(Last7Days)}
@@ -448,7 +433,7 @@ pub fn Overview() -> impl IntoView {
                         on:click=move |_| {
                             let now = now_timestamp();
                             let today = midnight_ts(now);
-                            set_range(today - 29 * 86400, now);
+                            apply_range(today - 29 * 86400, now);
                         }
                     >
                         {t!(Last30Days)}

@@ -3,13 +3,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gloo_net::Error as NetError;
-use gloo_net::http::Request;
-use leptos::prelude::*;
+use gloo_net::http::{Method, RequestBuilder, Response};
+use gloo_timers::callback::Timeout;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::components::toast::ToastManager;
-use crate::i18n::{I18n, K};
 use reactive_stores::{Patch, Store};
 
 thread_local! {
@@ -71,13 +69,36 @@ pub fn clear_cache() {
     FETCH_CACHE.with(|c| c.borrow_mut().clear());
 }
 
+thread_local! {
+    /// What to do when the admin API answers 401.
+    ///
+    /// Registered once by `App`, which captures the toast manager and the
+    /// translation handle while a reactive owner is current. `use_context`
+    /// cannot be used at call time: these requests are driven from async
+    /// tasks, and `spawn_local` does not propagate the reactive owner into
+    /// them, so the lookup returns `None` and the warning is never shown.
+    static UNAUTHORIZED_HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Register the handler invoked when the admin API answers 401.
+pub fn on_unauthorized(handler: impl Fn() + 'static) {
+    UNAUTHORIZED_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(handler)));
+}
+
 fn handle_401(status: u16) {
     if status != 401 {
         return;
     }
     clear_cache();
-    if let (Some(toast), Some(i18n)) = (use_context::<ToastManager>(), use_context::<I18n>()) {
-        toast.error(i18n.t_untracked(K::ApiKeyExpired));
+    let handled = UNAUTHORIZED_HOOK.with(|hook| match hook.borrow().as_ref() {
+        Some(handler) => {
+            handler();
+            true
+        }
+        None => false,
+    });
+    if !handled {
+        leptos::logging::warn!("admin API answered 401 and no handler is registered");
     }
 }
 
@@ -143,89 +164,159 @@ async fn response_to_error(resp: gloo_net::http::Response) -> ApiError {
     }
 }
 
+thread_local! {
+    /// The request each group currently has in flight, so a newer one can
+    /// cancel it.
+    ///
+    /// Entries are never removed once a request settles: the keys are a fixed
+    /// set of literals and a stale controller is inert, so the map stays at
+    /// one entry per group. A dynamic key would grow it without bound - keep
+    /// the groups a closed set.
+    static INFLIGHT: RefCell<HashMap<&'static str, web_sys::AbortController>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Signal for a request that supersedes whatever `group` had in flight.
+///
+/// Paging or re-filtering a list fires one request per click, and the earlier
+/// ones are still running when the next starts. Their results are discarded on
+/// arrival anyway, so cancelling them frees the connection instead of letting
+/// them finish for nothing.
+///
+/// The timeout is a timer that aborts the same controller: a request needs
+/// both, and `AbortSignal.any` (which would combine them) is too new to rely
+/// on. The timer is returned so the caller can keep it alive.
+fn supersede(group: &'static str) -> (Option<web_sys::AbortSignal>, Option<Timeout>) {
+    let Ok(controller) = web_sys::AbortController::new() else {
+        return (timeout_signal(), None);
+    };
+    let signal = controller.signal();
+    let abort_on_timeout = controller.clone();
+    let timeout = Timeout::new(REQUEST_TIMEOUT_MS, move || abort_on_timeout.abort());
+    INFLIGHT.with(|map| {
+        if let Some(previous) = map.borrow_mut().insert(group, controller) {
+            previous.abort();
+        }
+    });
+    (Some(signal), Some(timeout))
+}
+
+/// Send a request and hand back the response, or the error the API reported.
+///
+/// Every admin call shares the timeout, the JSON body, the 401 hook and the
+/// error-body parsing; repeating them per verb is how a verb ends up missing
+/// one of them.
+///
+/// `group` names a series of requests that supersede one another; see
+/// [`supersede`].
+async fn send(
+    method: Method,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<Response, ApiError> {
+    send_in_group(method, path, body, None).await
+}
+
+async fn send_in_group(
+    method: Method,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    group: Option<&'static str>,
+) -> Result<Response, ApiError> {
+    let url = format!("{}/{}", get_base_url(), path);
+    // The timer is held for the whole request: dropping it cancels the
+    // timeout, so it has to outlive the await below.
+    let (signal, _timeout) = match group {
+        Some(group) => supersede(group),
+        None => (timeout_signal(), None),
+    };
+    let builder = RequestBuilder::new(&url)
+        .method(method)
+        .abort_signal(signal.as_ref());
+    let request = match body {
+        Some(body) => builder
+            .header("Content-Type", "application/json")
+            .body(body.to_string()),
+        None => builder.build(),
+    }
+    .map_err(|e| NetError::GlooError(e.to_string()))?;
+    let resp = request.send().await?;
+    if resp.ok() {
+        Ok(resp)
+    } else {
+        let status = resp.status();
+        let err = response_to_error(resp).await;
+        handle_401(status);
+        Err(err)
+    }
+}
+
+/// [`send`] for a verb that changes state: a successful mutation invalidates
+/// the read cache so the next read observes it.
+///
+/// Everything is dropped rather than one resource's keys. Cached reads report
+/// counts (providers, models, requests), and any create, update or delete can
+/// move all of them - a stale total in the console is worse than the extra
+/// request this costs.
+async fn send_mutation(
+    method: Method,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<Response, ApiError> {
+    let resp = send(method, path, body).await?;
+    FETCH_CACHE.with(|c| c.borrow_mut().clear());
+    Ok(resp)
+}
+
+async fn api_get<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
+    send(Method::GET, path, None)
+        .await?
+        .json()
+        .await
+        .map_err(ApiError::from)
+}
+
+/// [`api_get`] for a group whose newer request cancels the older one.
+async fn api_get_in_group<T: DeserializeOwned>(
+    group: &'static str,
+    path: &str,
+) -> Result<T, ApiError> {
+    send_in_group(Method::GET, path, None, Some(group))
+        .await?
+        .json()
+        .await
+        .map_err(ApiError::from)
+}
+
 async fn api_post<T: DeserializeOwned>(
     path: &str,
     body: &serde_json::Value,
 ) -> Result<T, ApiError> {
-    let url = format!("{}/{}", get_base_url(), path);
-    let signal = timeout_signal();
-    let resp = Request::post(&url)
-        .header("Content-Type", "application/json")
-        .abort_signal(signal.as_ref())
-        .body(body.to_string())
-        .map_err(|e| NetError::GlooError(e.to_string()))?
-        .send()
-        .await?;
-    if resp.ok() {
-        // A successful mutation invalidates the read cache so the next read
-        // observes it.
-        FETCH_CACHE.with(|c| c.borrow_mut().clear());
-        resp.json().await.map_err(ApiError::from)
-    } else {
-        let status = resp.status();
-        let err = response_to_error(resp).await;
-        handle_401(status);
-        Err(err)
-    }
+    send_mutation(Method::POST, path, Some(body))
+        .await?
+        .json()
+        .await
+        .map_err(ApiError::from)
 }
 
 async fn api_put<T: DeserializeOwned>(path: &str, body: &serde_json::Value) -> Result<T, ApiError> {
-    let url = format!("{}/{}", get_base_url(), path);
-    let signal = timeout_signal();
-    let resp = Request::put(&url)
-        .header("Content-Type", "application/json")
-        .abort_signal(signal.as_ref())
-        .body(body.to_string())
-        .map_err(|e| NetError::GlooError(e.to_string()))?
-        .send()
-        .await?;
-    if resp.ok() {
-        FETCH_CACHE.with(|c| c.borrow_mut().clear());
-        resp.json().await.map_err(ApiError::from)
-    } else {
-        let status = resp.status();
-        let err = response_to_error(resp).await;
-        handle_401(status);
-        Err(err)
-    }
+    send_mutation(Method::PUT, path, Some(body))
+        .await?
+        .json()
+        .await
+        .map_err(ApiError::from)
 }
 
 async fn api_delete(path: &str) -> Result<(), ApiError> {
-    let url = format!("{}/{}", get_base_url(), path);
-    let signal = timeout_signal();
-    let resp = Request::delete(&url)
-        .abort_signal(signal.as_ref())
-        .send()
-        .await?;
-    if resp.ok() {
-        FETCH_CACHE.with(|c| c.borrow_mut().clear());
-        Ok(())
-    } else {
-        let status = resp.status();
-        let err = response_to_error(resp).await;
-        handle_401(status);
-        Err(err)
-    }
+    send_mutation(Method::DELETE, path, None).await?;
+    Ok(())
 }
 
-async fn api_get<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
-    let url = format!("{}/{}", get_base_url(), path);
-    let signal = timeout_signal();
-    let resp = Request::get(&url)
-        .abort_signal(signal.as_ref())
-        .send()
-        .await?;
-    if resp.ok() {
-        resp.json().await.map_err(ApiError::from)
-    } else {
-        let status = resp.status();
-        let err = response_to_error(resp).await;
-        handle_401(status);
-        Err(err)
-    }
-}
-
-async fn api_get_cached<T: DeserializeOwned>(path: &str, force: bool) -> Result<T, ApiError> {
+async fn api_get_cached<T: DeserializeOwned>(
+    group: &'static str,
+    path: &str,
+    force: bool,
+) -> Result<T, ApiError> {
     let key = path.to_string();
 
     if !force
@@ -244,19 +335,10 @@ async fn api_get_cached<T: DeserializeOwned>(path: &str, force: bool) -> Result<
             .map_err(|e| ApiError::from(NetError::GlooError(e.to_string())));
     }
 
-    let url = format!("{}/{}", get_base_url(), path);
-    let signal = timeout_signal();
-    let resp = Request::get(&url)
-        .abort_signal(signal.as_ref())
-        .send()
+    let text = send_in_group(Method::GET, path, None, Some(group))
+        .await?
+        .text()
         .await?;
-    if !resp.ok() {
-        let status = resp.status();
-        let err = response_to_error(resp).await;
-        handle_401(status);
-        return Err(err);
-    }
-    let text = resp.text().await?;
     let result: T = serde_json::from_str(&text)
         .map_err(|e| ApiError::from(NetError::GlooError(e.to_string())))?;
 
@@ -491,6 +573,7 @@ pub async fn fetch_overview_stats(
     force: bool,
 ) -> Result<OverviewStats, ApiError> {
     api_get_cached(
+        "stats",
         &format!("api/stats?start_ts={}&end_ts={}", start_ts, end_ts),
         force,
     )
@@ -520,6 +603,9 @@ pub struct ProxyLogEntryResponse {
     pub error_message: Option<String>,
     pub client_ip: Option<String>,
     pub request_id: String,
+    /// Id the upstream assigned to this call. Quoting it back is what makes a
+    /// question about one call answerable on the provider's side.
+    pub upstream_request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -539,30 +625,39 @@ fn push_qs(parts: &mut Vec<String>, key: &str, value: Option<impl std::fmt::Disp
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Filters for `/api/data/proxy-log`.
+///
+/// The page builds these from eight separate form signals; passing them as
+/// positional arguments meant the call site was a row of bare `Option<String>`
+/// whose order nothing checked.
+#[derive(Default, Clone)]
+pub struct ProxyLogFilter {
+    pub start_ts: Option<i64>,
+    pub end_ts: Option<i64>,
+    pub provider_name: Option<String>,
+    pub model_name: Option<String>,
+    pub api_key_name: Option<String>,
+    pub client_ip: Option<String>,
+    pub status: Option<String>,
+    pub endpoint: Option<String>,
+    pub is_streaming: Option<bool>,
+}
+
 pub async fn fetch_proxy_logs(
     page: u64,
     per_page: u64,
-    start_ts: Option<i64>,
-    end_ts: Option<i64>,
-    provider_name: Option<String>,
-    model_name: Option<String>,
-    api_key_name: Option<String>,
-    client_ip: Option<String>,
-    status: Option<String>,
-    endpoint: Option<String>,
-    is_streaming: Option<bool>,
+    filter: &ProxyLogFilter,
 ) -> Result<PaginatedResponse<ProxyLogEntryResponse>, ApiError> {
     let mut parts = vec![format!("page={}", page), format!("per_page={}", per_page)];
-    push_qs(&mut parts, "start_ts", start_ts);
-    push_qs(&mut parts, "end_ts", end_ts);
-    push_qs(&mut parts, "provider_name", provider_name);
-    push_qs(&mut parts, "model_name", model_name);
-    push_qs(&mut parts, "api_key_name", api_key_name);
-    push_qs(&mut parts, "client_ip", client_ip);
-    push_qs(&mut parts, "status", status);
-    push_qs(&mut parts, "endpoint", endpoint);
-    push_qs(&mut parts, "is_streaming", is_streaming);
+    push_qs(&mut parts, "start_ts", filter.start_ts);
+    push_qs(&mut parts, "end_ts", filter.end_ts);
+    push_qs(&mut parts, "provider_name", filter.provider_name.clone());
+    push_qs(&mut parts, "model_name", filter.model_name.clone());
+    push_qs(&mut parts, "api_key_name", filter.api_key_name.clone());
+    push_qs(&mut parts, "client_ip", filter.client_ip.clone());
+    push_qs(&mut parts, "status", filter.status.clone());
+    push_qs(&mut parts, "endpoint", filter.endpoint.clone());
+    push_qs(&mut parts, "is_streaming", filter.is_streaming);
     let path = format!("api/data/proxy-log?{}", parts.join("&"));
-    api_get(&path).await
+    api_get_in_group("proxy-log", &path).await
 }

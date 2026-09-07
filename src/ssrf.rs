@@ -7,7 +7,7 @@ use dashmap::DashMap;
 use reqwest::Url;
 use tracing::warn;
 
-use crate::app::AppState;
+use crate::app::{AppState, insert_capped};
 use crate::error::AitError;
 use crate::middleware::CACHE_TTL;
 
@@ -51,7 +51,19 @@ async fn resolve_and_check(
     // set would keep denying this host for the whole TTL after DNS was
     // corrected to a public address. A rejected host is re-resolved on the
     // next request instead, which fails closed again while it points inward.
-    dns_cache.insert(host.to_string(), (ips.clone(), Instant::now()));
+    //
+    // The deadline is re-armed only when this request actually resolved.
+    // Refreshing it on a cache hit would keep an active host's entry below the
+    // TTL forever, and since `pinned_client` pins DNS to exactly these
+    // addresses, a provider that moved would stay unreachable until the
+    // process restarted.
+    let stale = dns_cache
+        .get(host)
+        .map(|entry| entry.1.elapsed() >= CACHE_TTL)
+        .unwrap_or(true);
+    if stale {
+        dns_cache.insert(host.to_string(), (ips.clone(), Instant::now()));
+    }
 
     Ok(ips)
 }
@@ -151,10 +163,30 @@ pub(crate) fn pinned_client(
         opaque_error()
     })?;
 
+    // Each entry owns a connection pool, so this cache is capped like the
+    // others rather than left to grow until the periodic cleanup reaps it.
+    insert_capped(
+        &state.pinned_clients,
+        &cache_key,
+        (client.clone(), Instant::now()),
+        state.config.server.cache_max_entries as usize,
+    );
+    Ok(client)
+}
+
+/// Drop the pinned clients cached for `host`.
+///
+/// A provider edit only invalidates the host it named; every other provider
+/// keeps its pooled connections. Entries for a host that stops being used are
+/// reaped by the periodic cleanup (see `spawn_caches_cleanup`).
+pub(crate) fn evict_pinned_clients(state: &AppState, host: &str) {
+    // `Url::host_str` renders IPv6 literals with brackets, and `pinned_client`
+    // builds its key from the bare form.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let prefix = format!("{host}:");
     state
         .pinned_clients
-        .insert(cache_key, (client.clone(), Instant::now()));
-    Ok(client)
+        .retain(|key, _| !key.starts_with(&prefix));
 }
 
 /// Resolve `host`, serving the DNS cache while it is fresh. Callers decide
@@ -194,8 +226,8 @@ fn is_allowed(ip: &IpAddr, allowed_cidrs: &[String]) -> bool {
 /// RFC 4291 IPv4-mapped `::ffff:a.b.c.d` and the deprecated IPv4-compatible
 /// `::a.b.c.d` are both covered by [`Ipv6Addr::to_ipv4`]; the latter matters
 /// because `::` maps to `0.0.0.0` and connecting to the unspecified address
-/// reaches loopback on Linux. RFC 6052 NAT64 `64:ff9b::/96` is decoded by
-/// hand below.
+/// reaches loopback on Linux. RFC 6052 NAT64 `64:ff9b::/96` and 6to4
+/// `2002::/16` (RFC 3056) are decoded by hand below.
 fn normalize_ip(ip: &IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => *ip,
@@ -212,6 +244,16 @@ fn normalize_ip(ip: &IpAddr) -> IpAddr {
                     (s[7] & 0xff) as u8,
                 ));
             }
+            // 6to4 (RFC 3056): the embedded IPv4 sits in the 32 bits after
+            // the prefix, which `to_ipv4` does not cover.
+            if s[0] == 0x2002 {
+                return IpAddr::V4(Ipv4Addr::new(
+                    (s[1] >> 8) as u8,
+                    (s[1] & 0xff) as u8,
+                    (s[2] >> 8) as u8,
+                    (s[2] & 0xff) as u8,
+                ));
+            }
             IpAddr::V6(*v6)
         }
     }
@@ -224,35 +266,58 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// IPv4 blocks an upstream must not reach, as `(prefix, prefix_len)`.
+///
+/// Table-driven rather than a `match` on the leading octet: the special-use
+/// registry contains entries a leading-octet match cannot express (a /15, a
+/// /24 inside an otherwise public /16), and every one it missed was a hole.
+///
+/// Addresses reach this list already canonicalized by [`normalize_ip`], so an
+/// IPv4-mapped (`::ffff:`) or 6to4 (`2002:`) peer is checked as IPv4.
+const BLOCKED_V4: &[(Ipv4Addr, u8)] = &[
+    (Ipv4Addr::new(0, 0, 0, 0), 8),      // "this network" (RFC 1122)
+    (Ipv4Addr::new(10, 0, 0, 0), 8),     // private (RFC 1918)
+    (Ipv4Addr::new(100, 64, 0, 0), 10),  // carrier NAT (RFC 6598)
+    (Ipv4Addr::new(127, 0, 0, 0), 8),    // loopback
+    (Ipv4Addr::new(169, 254, 0, 0), 16), // link-local
+    (Ipv4Addr::new(172, 16, 0, 0), 12),  // private (RFC 1918)
+    (Ipv4Addr::new(192, 0, 0, 0), 24),   // IETF protocol assignments
+    (Ipv4Addr::new(192, 88, 99, 0), 24), // 6to4 relay anycast (RFC 7526)
+    (Ipv4Addr::new(192, 168, 0, 0), 16), // private (RFC 1918)
+    (Ipv4Addr::new(198, 18, 0, 0), 15),  // benchmarking (RFC 2544)
+    (Ipv4Addr::new(224, 0, 0, 0), 4),    // multicast
+    (Ipv4Addr::new(240, 0, 0, 0), 4),    // reserved, incl. broadcast
+                                         // The three documentation ranges (192.0.2.0/24, 198.51.100.0/24,
+                                         // 203.0.113.0/24) are deliberately absent: they route nowhere an attacker
+                                         // wants to reach, and 192.0.2.0/24 is what the tests use as a DNS-free
+                                         // "public" literal.
+];
+
+/// IPv6 blocks an upstream must not reach.
+///
+/// `::1` and `::` never arrive here: both lie in `::/96` and [`normalize_ip`]
+/// has already mapped them to IPv4, which [`BLOCKED_V4`] rejects.
+const BLOCKED_V6: &[(Ipv6Addr, u8)] = &[
+    (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7), // unique local (RFC 4193)
+    (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10), // link-local
+    (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8), // multicast
+    // Local-use NAT64 (RFC 8215): distinct from the `64:ff9b::/96` prefix
+    // `normalize_ip` decodes into an IPv4 address.
+    (Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48),
+    // 2001:db8::/32 (documentation) is absent for the same reason as the IPv4
+    // documentation ranges: it is what the tests use as a public literal.
+];
+
 fn is_blocked_v4(ip: &Ipv4Addr) -> bool {
-    let o = ip.octets();
-    match o[0] {
-        0 => true,
-        10 => true,
-        127 => true,
-        169 if o[1] == 254 => true,
-        172 if (16..=31).contains(&o[1]) => true,
-        192 if o[1] == 168 => true,
-        100 if (64..=127).contains(&o[1]) => true,
-        198 if o[1] == 18 => true,
-        _ => false,
-    }
+    BLOCKED_V4
+        .iter()
+        .any(|(prefix, len)| ipv4_in_prefix(ip, prefix, *len))
 }
 
 fn is_blocked_v6(ip: &Ipv6Addr) -> bool {
-    let s = ip.segments();
-    // Loopback (::1) and the unspecified address (::) never reach this point:
-    // both lie in ::/96 and `normalize_ip` has already mapped them to IPv4
-    // (0.0.0.1 / 0.0.0.0), which `is_blocked_v4` rejects.
-    // fc00::/7 (unique local)
-    if s[0] & 0xfe00 == 0xfc00 {
-        return true;
-    }
-    // fe80::/10 (link-local)
-    if s[0] & 0xffc0 == 0xfe80 {
-        return true;
-    }
-    false
+    BLOCKED_V6
+        .iter()
+        .any(|(prefix, len)| ipv6_in_prefix(ip, prefix, *len))
 }
 
 /// Check whether `ip` falls inside the CIDR range described by `cidr_str`.
@@ -397,6 +462,17 @@ mod tests {
     }
 
     #[test]
+    fn six_to_four_metadata_blocked() {
+        // 6to4 embeds the IPv4 address in the 32 bits after the prefix.
+        assert!(!allowed("2002:a9fe:a9fe::"));
+    }
+
+    #[test]
+    fn six_to_four_public_allowed() {
+        assert!(allowed("2002:808:808::"));
+    }
+
+    #[test]
     fn mapped_matches_v4_cidr_whitelist() {
         assert!(is_allowed(
             &"::ffff:192.168.3.130".parse().unwrap(),
@@ -446,6 +522,40 @@ mod tests {
         assert!(!allowed("169.254.1.1"));
     }
 
+    #[test]
+    fn v4_special_use_blocks_outside_the_rfc1918_ranges() {
+        // Each of these sat outside the old leading-octet match: a /24 inside
+        // an otherwise public /16, two documentation ranges, multicast and the
+        // reserved block.
+        for ip in [
+            "192.0.0.1",   // IETF protocol assignments
+            "192.88.99.1", // 6to4 relay anycast
+            "198.19.0.1",  // benchmarking, second half of 198.18.0.0/15
+            "224.0.0.1",   // multicast
+            "239.255.0.1", // administratively scoped multicast
+            "240.0.0.1",   // reserved
+            "255.255.255.255",
+        ] {
+            assert!(!allowed(ip), "{ip} must be blocked");
+        }
+    }
+
+    #[test]
+    fn v4_public_addresses_stay_allowed() {
+        // The widened ranges must not swallow routable space, and the
+        // documentation ranges stay reachable on purpose.
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "172.32.0.1", // just outside 172.16.0.0/12
+        ] {
+            assert!(allowed(ip), "{ip} must stay reachable");
+        }
+    }
+
     // ── is_blocked_v6 remaining arms ──
 
     #[test]
@@ -461,6 +571,17 @@ mod tests {
     #[test]
     fn v6_link_local_blocked() {
         assert!(!allowed("fe80::1"));
+    }
+
+    #[test]
+    fn v6_multicast_and_local_nat64_blocked() {
+        // Neither was covered before: `ff00::/8` had no arm at all, and
+        // `64:ff9b:1::/48` slipped past because `normalize_ip` only decodes
+        // the `64:ff9b::/96` form into an IPv4 address.
+        assert!(!allowed("ff02::1"));
+        assert!(!allowed("64:ff9b:1::c0a8:1"));
+        // Documentation space stays reachable, as it does for IPv4.
+        assert!(allowed("2001:db8::1"));
     }
 
     // ── ip_in_cidr / ipv4_in_prefix / ipv6_in_prefix ──
@@ -638,6 +759,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dns_cache_ttl_is_only_rearmed_when_the_entry_is_stale() {
+        let (state, _dir) = crate::test_utils::create_test_state();
+        let cache = &state.ssrf_dns_cache;
+        // A literal IP needs no DNS, so the check runs offline.
+        let url = reqwest::Url::parse("http://192.0.2.1/api").unwrap();
+        check_ssrf(&url, &[], cache, "t").await.unwrap();
+        assert!(cache.contains_key("192.0.2.1"));
+
+        // A hit on a fresh entry must not push the deadline out: re-arming on
+        // every request would keep an active host pinned to the address it
+        // resolved to on first use for the lifetime of the process.
+        let backdated = Instant::now() - Duration::from_secs(10);
+        if let Some(mut entry) = cache.get_mut("192.0.2.1") {
+            entry.1 = backdated;
+        }
+        check_ssrf(&url, &[], cache, "t").await.unwrap();
+        let age = cache.get("192.0.2.1").unwrap().1.elapsed();
+        assert!(
+            age >= Duration::from_secs(10),
+            "hit re-armed the TTL: {age:?}"
+        );
+
+        // Once the entry is past the TTL the next check resolves again, and
+        // only then is the deadline re-armed.
+        let expired = Instant::now() - CACHE_TTL - Duration::from_secs(1);
+        if let Some(mut entry) = cache.get_mut("192.0.2.1") {
+            entry.1 = expired;
+        }
+        check_ssrf(&url, &[], cache, "t").await.unwrap();
+        let age = cache.get("192.0.2.1").unwrap().1.elapsed();
+        assert!(
+            age < Duration::from_secs(10),
+            "stale entry was not re-armed: {age:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn allowed_resolution_is_cached() {
         // 192.0.2.0/24 is reserved for documentation: a literal, DNS-free
         // address that the blocked ranges do not cover.
@@ -743,6 +901,43 @@ mod tests {
         // The cache key must use the bare address form; a bracketed key would
         // miss on subsequent lookups and rebuild a client per request.
         assert_eq!(state.pinned_clients.len(), 1);
+    }
+
+    #[test]
+    fn pinned_client_is_bounded_like_the_other_caches() {
+        // Each entry owns a connection pool, so this cache has to honour the
+        // same cap instead of growing until the periodic cleanup reaps it.
+        let (mut state, _dir) = crate::test_utils::create_test_state();
+        Arc::make_mut(&mut state.config).server.cache_max_entries = 4;
+        let ips = vec!["192.0.2.1".parse().unwrap()];
+        for i in 0..8 {
+            let url = reqwest::Url::parse(&format!("http://upstream{i}.test/api")).unwrap();
+            let _ = pinned_client(&state, &url, &ips).unwrap();
+        }
+        assert!(
+            state.pinned_clients.len() <= 4,
+            "pinned clients grew past the cap: {}",
+            state.pinned_clients.len()
+        );
+    }
+
+    #[test]
+    fn evict_pinned_clients_drops_only_the_named_host() {
+        let (state, _dir) = crate::test_utils::create_test_state();
+        let ips = vec!["192.0.2.1".parse().unwrap()];
+        for host in ["keep.test", "drop.test"] {
+            let url = reqwest::Url::parse(&format!("http://{host}/api")).unwrap();
+            let _ = pinned_client(&state, &url, &ips).unwrap();
+        }
+        evict_pinned_clients(&state, "drop.test");
+        assert_eq!(state.pinned_clients.len(), 1);
+        assert!(
+            state
+                .pinned_clients
+                .iter()
+                .all(|e| e.key().starts_with("keep.test:")),
+            "the other provider must keep its pooled client"
+        );
     }
 
     #[test]

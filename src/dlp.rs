@@ -8,7 +8,7 @@
 //! scanned in one pass regardless of how many rules are configured.
 
 use crate::config::DlpConfig;
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, BuildError};
 use serde_json::Value;
 
 /// Scanner over the configured literal values.
@@ -29,7 +29,12 @@ pub struct DlpScanner {
 }
 
 impl DlpScanner {
-    pub fn new(config: &DlpConfig) -> Self {
+    /// Build the scanner, or fail.
+    ///
+    /// A scanner that could not be built would match nothing while DLP still
+    /// looks configured, so there is no degraded mode: the caller has to treat
+    /// this as a startup failure instead of running without detection.
+    pub fn new(config: &DlpConfig) -> Result<Self, BuildError> {
         // Empty rules would match everywhere; drop them up front.
         let rules: Vec<String> = config
             .sensitive_values
@@ -39,22 +44,16 @@ impl DlpScanner {
             .collect();
         let enabled = config.enabled && !rules.is_empty();
         let matcher = if enabled {
-            match AhoCorasick::new(rules.iter().map(String::as_str)) {
-                Ok(matcher) => Some(matcher),
-                Err(e) => {
-                    tracing::warn!("[dlp] automaton build failed, detection disabled: {e}");
-                    None
-                }
-            }
+            Some(AhoCorasick::new(rules.iter().map(String::as_str))?)
         } else {
             None
         };
-        Self {
-            enabled: enabled && matcher.is_some(),
+        Ok(Self {
+            enabled,
             rules,
             matcher,
             scan_numbers: config.scan_numbers,
-        }
+        })
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -150,20 +149,20 @@ mod tests {
 
     #[test]
     fn disabled_scanner_matches_nothing() {
-        let scanner = DlpScanner::new(&config(false, &["13800138000"]));
+        let scanner = DlpScanner::new(&config(false, &["13800138000"])).unwrap();
         assert!(scanner.scan(&body("my phone is 13800138000")).is_none());
     }
 
     #[test]
     fn empty_values_never_blocks() {
-        let scanner = DlpScanner::new(&config(true, &[]));
+        let scanner = DlpScanner::new(&config(true, &[])).unwrap();
         assert!(scanner.scan(&body("13800138000")).is_none());
         assert!(!scanner.is_enabled());
     }
 
     #[test]
     fn matches_substring_in_string_value() {
-        let scanner = DlpScanner::new(&config(true, &["13800138000"]));
+        let scanner = DlpScanner::new(&config(true, &["13800138000"])).unwrap();
         assert_eq!(
             scanner.scan(&body("my phone is 13800138000")),
             Some("13800138000")
@@ -172,13 +171,13 @@ mod tests {
 
     #[test]
     fn does_not_match_embedded_in_different_value() {
-        let scanner = DlpScanner::new(&config(true, &["13800138000"]));
+        let scanner = DlpScanner::new(&config(true, &["13800138000"])).unwrap();
         assert!(scanner.scan(&body("13800138001")).is_none());
     }
 
     #[test]
     fn case_sensitive_match() {
-        let scanner = DlpScanner::new(&config(true, &["sk-secretvalue"]));
+        let scanner = DlpScanner::new(&config(true, &["sk-secretvalue"])).unwrap();
         assert!(scanner.scan(&body("SK-SECRETVALUE")).is_none());
         assert_eq!(
             scanner.scan(&body("sk-secretvalue")),
@@ -188,14 +187,14 @@ mod tests {
 
     #[test]
     fn ignores_object_keys() {
-        let scanner = DlpScanner::new(&config(true, &["13800138000"]));
+        let scanner = DlpScanner::new(&config(true, &["13800138000"])).unwrap();
         let value = serde_json::json!({ "13800138000": "safe" });
         assert!(scanner.scan(&value).is_none());
     }
 
     #[test]
     fn scans_nested_arrays_and_objects() {
-        let scanner = DlpScanner::new(&config(true, &["idcard"]));
+        let scanner = DlpScanner::new(&config(true, &["idcard"])).unwrap();
         let value = serde_json::json!({
             "messages": [
                 { "role": "user", "content": "here is idcard embedded" },
@@ -207,7 +206,7 @@ mod tests {
 
     #[test]
     fn number_leaf_ignored_by_default() {
-        let scanner = DlpScanner::new(&config(true, &["13800138000"]));
+        let scanner = DlpScanner::new(&config(true, &["13800138000"])).unwrap();
         // A purely numeric rule arriving as a JSON number literal stays
         // invisible unless scan_numbers is enabled.
         assert!(
@@ -224,7 +223,7 @@ mod tests {
 
     #[test]
     fn number_leaf_matched_when_scan_numbers_enabled() {
-        let scanner = DlpScanner::new(&config_scanning_numbers(true, &["13800138000"]));
+        let scanner = DlpScanner::new(&config_scanning_numbers(true, &["13800138000"])).unwrap();
         assert_eq!(
             scanner.scan(&serde_json::json!({"user_id": 13800138000u64})),
             Some("13800138000")
@@ -238,7 +237,7 @@ mod tests {
 
     #[test]
     fn scan_numbers_does_not_change_other_behaviour() {
-        let scanner = DlpScanner::new(&config_scanning_numbers(true, &["13800138000"]));
+        let scanner = DlpScanner::new(&config_scanning_numbers(true, &["13800138000"])).unwrap();
         // Strings still match...
         assert_eq!(
             scanner.scan(&body("my phone is 13800138000")),
@@ -260,7 +259,7 @@ mod tests {
 
     #[test]
     fn returns_first_configured_rule_on_match() {
-        let scanner = DlpScanner::new(&config(true, &["aaa", "bbb"]));
+        let scanner = DlpScanner::new(&config(true, &["aaa", "bbb"])).unwrap();
         // Returns the first configured rule that matches,
         // independent of where it appears in the body text.
         assert_eq!(scanner.scan(&body("bbb then aaa")), Some("aaa"));

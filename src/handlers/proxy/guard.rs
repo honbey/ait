@@ -10,6 +10,16 @@ pub(crate) struct UsageTokens {
     pub(crate) cached_tokens: Option<i64>,
 }
 
+/// Serialized name of the field [`parse_usage`] reads.
+///
+/// Lives beside the parser because the SSE path scans for this before paying
+/// for a JSON parse - a rename has to move both, or the scan silently starts
+/// skipping every payload.
+pub(crate) const USAGE_KEY: &[u8] = b"\"usage\"";
+
+/// Serialized name of the field [`parse_upstream_request_id`] reads.
+pub(crate) const ID_KEY: &[u8] = b"\"id\"";
+
 pub(crate) fn parse_usage(body: &[u8]) -> UsageTokens {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return UsageTokens::default();
@@ -56,6 +66,15 @@ pub(crate) fn parse_usage(body: &[u8]) -> UsageTokens {
         total_tokens,
         cached_tokens,
     }
+}
+
+/// The id the upstream reports for a call, when it puts one in the payload.
+///
+/// Most OpenAI-compatible APIs send it as `id` on every payload; some only set
+/// the `x-request-id` response header, which the caller prefers when present.
+pub(crate) fn parse_upstream_request_id(body: &[u8]) -> Option<String> {
+    let val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    val.get("id").and_then(|v| v.as_str()).map(str::to_string)
 }
 
 pub(crate) struct ProxyLogGuard {
@@ -114,6 +133,22 @@ impl Drop for ProxyLogGuard {
 mod tests {
     use super::*;
     use crate::test_utils::{create_test_state_fast_logs, make_proxy_event};
+
+    #[test]
+    fn parse_upstream_request_id_reads_the_id_field() {
+        let body = br#"{"id":"chatcmpl-1","choices":[]}"#;
+        assert_eq!(
+            parse_upstream_request_id(body).as_deref(),
+            Some("chatcmpl-1")
+        );
+    }
+
+    #[test]
+    fn parse_upstream_request_id_ignores_missing_or_non_string() {
+        assert_eq!(parse_upstream_request_id(br#"{"choices":[]}"#), None);
+        assert_eq!(parse_upstream_request_id(br#"{"id":42}"#), None);
+        assert_eq!(parse_upstream_request_id(b"not json"), None);
+    }
 
     #[test]
     fn parse_chat_completions_usage() {

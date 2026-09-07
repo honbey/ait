@@ -72,7 +72,8 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<()> {
             provider_type          VARCHAR NOT NULL DEFAULT '',
             response_body_size     BIGINT,
             error_message          VARCHAR,
-            client_ip              VARCHAR
+            client_ip              VARCHAR,
+            upstream_request_id    VARCHAR
         );
         CREATE TABLE IF NOT EXISTS audit_log (
             timestamp   TIMESTAMP NOT NULL,
@@ -85,6 +86,11 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_access_log_timestamp ON access_log(timestamp);
         CREATE INDEX IF NOT EXISTS idx_proxy_log_timestamp ON proxy_log(timestamp);
         CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON audit_log(timestamp);",
+    )?;
+    // The column is appended, not inserted, for files that predate it - which
+    // is where the appender binds it, so both layouts stay aligned.
+    conn.execute_batch(
+        "ALTER TABLE proxy_log ADD COLUMN IF NOT EXISTS upstream_request_id VARCHAR;",
     )
 }
 
@@ -103,6 +109,7 @@ impl LogManager {
         let analytics = Analytics::new(
             conn.try_clone()?,
             config.analytics_timeout_secs,
+            config.proxy_log_timeout_secs,
             config.analytics_workers,
             query_timeout,
         );
@@ -163,6 +170,11 @@ impl LogManager {
         }
     }
 
+    /// Audit events share the bounded channel with proxy and access events, so
+    /// a sustained burst can drop one rather than block the caller or let the
+    /// buffer grow without bound. DuckDB ingests rows far faster than the
+    /// proxy emits them (hundreds of thousands per second), which keeps the
+    /// buffer from filling in practice.
     pub fn log_audit(&self, event: AuditEvent) {
         if let Some(loki) = &self.loki {
             loki.send(LogEvent::Audit(event.clone()));
@@ -309,10 +321,15 @@ fn worker_loop(
             }
         }
 
-        while let Ok(event) = receiver.try_recv() {
-            match event {
-                LogEvent::Shutdown => shutdown = true,
-                other => buffer.push(other),
+        // Drain at most one batch. Under sustained load the channel can hold
+        // far more than that (up to `log.channel_cap`), and taking all of it
+        // would grow the buffer to the channel's capacity before a single row
+        // was written.
+        while (buffer.len() as u64) < flush_batch {
+            match receiver.try_recv() {
+                Ok(LogEvent::Shutdown) => shutdown = true,
+                Ok(other) => buffer.push(other),
+                Err(_) => break,
             }
         }
 
@@ -369,6 +386,93 @@ fn flush(
 mod tests {
     use super::writes::cleanup_expired;
     use super::*;
+
+    // ── Throughput checks (manual: `cargo test -- --ignored --nocapture`) ──
+
+    const PERF_ROWS: u64 = 200_000;
+
+    /// Rows the manual throughput checks seed. Overridable so the query
+    /// benchmark can be run in a debug build, where DuckDB is compiled without
+    /// optimisations and 200k rows do not ingest inside the deadline:
+    /// `AIT_PERF_ROWS=20000 cargo test --bin ait perf_proxy_log_query -- --ignored`.
+    fn perf_rows() -> u64 {
+        std::env::var("AIT_PERF_ROWS")
+            .ok()
+            .and_then(|rows| rows.parse().ok())
+            .unwrap_or(PERF_ROWS)
+    }
+
+    /// Fill the log with `rows` proxy events and wait until the worker has
+    /// flushed every one of them, so a query measures the full table.
+    async fn seed_proxy_rows(log_manager: &LogManager, rows: u64) {
+        let now = Utc::now().timestamp();
+        let start = Instant::now();
+        for i in 0..rows {
+            log_manager.log_proxy(make_proxy_event(
+                &format!("m{}", i % 50),
+                if i % 7 == 0 { "error" } else { "success" },
+                100,
+            ));
+        }
+        let queued = start.elapsed();
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            let overview = log_manager.overview(now - 3600, now + 3600).await.unwrap();
+            if overview.total_requests >= rows {
+                let elapsed = start.elapsed();
+                println!(
+                    "PERF ingest: {rows} rows queued in {queued:?}, durable in {elapsed:?} \
+                     ({:.0} rows/s)",
+                    rows as f64 / elapsed.as_secs_f64()
+                );
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "only {} of {rows} rows were flushed",
+                overview.total_requests
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual throughput check"]
+    async fn perf_proxy_log_ingest() {
+        let (log_manager, _dir) = temp_log_manager(1000, 1, 100_000, u64::MAX, 30);
+        seed_proxy_rows(&log_manager, perf_rows()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "manual throughput check"]
+    async fn perf_proxy_log_query() {
+        let (log_manager, _dir) = temp_log_manager(1000, 1, 100_000, u64::MAX, 30);
+        seed_proxy_rows(&log_manager, perf_rows()).await;
+        let now = Utc::now().timestamp();
+        // Each case repeats: the first pass pays for statement preparation and
+        // the optimiser's cold start, which is not what this measures. Page 199
+        // lands near the end of the table, so it exercises the OFFSET walk that
+        // `MAX_OFFSET_ROWS` bounds; page 1000 is past the end, where only the
+        // count runs.
+        for page in [1, 1, 1, 199, 199, 199, 1000, 1000, 1000] {
+            let params = crate::db::models::ProxyLogQueryParams {
+                page,
+                per_page: 100,
+                start_ts: Some(now - 3600),
+                end_ts: Some(now + 3600),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let result = log_manager.query_proxy_logs(params).await.unwrap();
+            println!(
+                "PERF query at offset {}: total={} rows={} in {:?}",
+                (page - 1) * 100,
+                result.total,
+                result.items.len(),
+                start.elapsed()
+            );
+        }
+    }
 
     #[test]
     fn duckdb_limits_reach_cloned_connections() {

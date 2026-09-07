@@ -1,22 +1,34 @@
 use crate::error::BlockingError;
 use tokio::time::{Duration, timeout};
 
+/// How long a caller waits for a blocking task before giving up.
+///
+/// Giving up does not stop the task: `spawn_blocking` has no cancellation, so
+/// one that outlives this deadline keeps its thread until it finishes. What
+/// frees the thread is the bound underneath - SQLite's `busy_timeout` and the
+/// DuckDB watchdog both abort the operation itself. This deadline only stops a
+/// caller from waiting forever behind a task that is stuck.
+pub(crate) const BLOCKING_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Run a blocking operation (DB IO) on a dedicated blocking thread so it does
 /// not stall the tokio async executor.
 ///
-/// `Database` is backed by SQLite via `Arc<Mutex<Connection>>`. All database
-/// operations must go through this helper because the Mutex must be acquired
-/// on a blocking thread. Holding the Mutex on a tokio worker thread stalls
-/// every other task on that thread (including in-flight proxy streams).
+/// `Database` is one SQLite writer plus a pool of readers, each an
+/// `Arc<Mutex<Connection>>`. All database operations must go through this
+/// helper because acquiring one of those mutexes can block: doing it on a
+/// tokio worker thread stalls every other task on that thread (including
+/// in-flight proxy streams). Readers are handed out by scanning for a free
+/// one first, so a caller only waits when the whole pool is busy.
 ///
-/// Returns `Err(BlockingError::Timeout)` if the task does not complete within
-/// 30 seconds, or `Err(BlockingError::Join)` if the task panicked.
+/// Returns `Err(BlockingError::Timeout)` if the task has not completed within
+/// [`BLOCKING_TIMEOUT`] - the task itself keeps running - or
+/// `Err(BlockingError::Join)` if it panicked.
 pub async fn run_blocking<T, F>(f: F) -> Result<T, BlockingError>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    timeout(Duration::from_secs(30), tokio::task::spawn_blocking(f))
+    timeout(BLOCKING_TIMEOUT, tokio::task::spawn_blocking(f))
         .await
         .map_err(|_| BlockingError::Timeout)?
         .map_err(BlockingError::Join)

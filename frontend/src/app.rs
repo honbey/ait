@@ -4,10 +4,11 @@ use leptos_router::{
     components::{ParentRoute, Route, Router, Routes},
 };
 
+use crate::api;
 use crate::components::console_layout::ConsoleShell;
 use crate::components::toast::{ToastContainer, ToastManager};
 use crate::components::topbar::Topbar;
-use crate::i18n::I18n;
+use crate::i18n::{I18n, K};
 use crate::pages::about::AboutPage;
 use crate::pages::apikeys::ApiKeysPage;
 use crate::pages::docs::DocsPage;
@@ -43,7 +44,13 @@ pub fn App() -> impl IntoView {
     let i18n = I18n::new(&initial_lang);
     provide_context(i18n.clone());
 
-    provide_context(ToastManager::new());
+    let toast_manager = ToastManager::new();
+    provide_context(toast_manager);
+    // Captured here rather than looked up when the 401 arrives: by then the
+    // request is running in an async task the reactive owner was never
+    // propagated into, so `use_context` would find nothing.
+    let i18n_for_401 = i18n.clone();
+    api::on_unauthorized(move || toast_manager.error(i18n_for_401.t_untracked(K::ApiKeyExpired)));
 
     let stored_theme = match storage::get_item(storage::THEME_KEY).as_deref() {
         Some("dark") => Some(true),

@@ -22,22 +22,42 @@ pub fn inject_default_shadow(val: &mut serde_json::Value, model_name: &str) {
 
 #[async_trait::async_trait]
 pub trait UpstreamProvider: Send + Sync {
+    /// The shared client, base URL and auth header the provider is built on.
+    fn core(&self) -> &ProviderCore;
+
+    /// Every provider so far sends the same OpenAI-shaped request, so this is
+    /// the default; one that needs a different body or path overrides it.
     async fn build_request(
         &self,
-        client: &Client,
+        _client: &Client,
         body: serde_json::Value,
         stream: bool,
         upstream_model: &str,
         upstream_path: &str,
-    ) -> Result<reqwest::Request, String>;
+    ) -> Result<reqwest::Request, String> {
+        self.core()
+            .finalize_request(body, stream, upstream_model, upstream_path)
+    }
 
     fn transform_response(&self, body: &[u8], model_name: &str) -> Vec<u8> {
-        let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
-            return body.to_vec();
-        };
-        inject_default_shadow(&mut val, model_name);
-        serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec())
+        transform_with(body, model_name, |_| {})
     }
+}
+
+/// Parse a response, stamp the shadow fields, apply a provider-specific
+/// rewrite and serialize it again. Any step that fails falls back to the bytes
+/// upstream sent, so a rewrite can never turn a good response into an error.
+fn transform_with(
+    body: &[u8],
+    model_name: &str,
+    rewrite: impl FnOnce(&mut serde_json::Value),
+) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.to_vec();
+    };
+    inject_default_shadow(&mut val, model_name);
+    rewrite(&mut val);
+    serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec())
 }
 
 pub struct ProviderCore {
@@ -110,7 +130,12 @@ pub fn create_provider(provider: &Provider, http_client: Client) -> Arc<dyn Upst
     match provider.provider_type {
         ProviderType::Ollama => Arc::new(OllamaProvider::new(core)),
         ProviderType::Llamacpp => Arc::new(LlamacppProvider::new(core)),
-        _ => Arc::new(OpenAICompatProvider::new(core)),
+        // DeepSeek and Zhipu speak the OpenAI wire format. They are listed
+        // instead of a `_` arm so adding a provider type breaks the build
+        // rather than silently falling back to the OpenAI client.
+        ProviderType::OpenAICompat | ProviderType::DeepSeek | ProviderType::Zhipu => {
+            Arc::new(OpenAICompatProvider::new(core))
+        }
     }
 }
 
@@ -138,25 +163,21 @@ mod tests {
 
     // ── transform_response (default impl) ──
 
-    struct BareProvider;
+    struct BareProvider {
+        core: ProviderCore,
+    }
 
-    #[async_trait::async_trait]
     impl UpstreamProvider for BareProvider {
-        async fn build_request(
-            &self,
-            _client: &Client,
-            _body: serde_json::Value,
-            _stream: bool,
-            _upstream_model: &str,
-            _upstream_path: &str,
-        ) -> Result<reqwest::Request, String> {
-            unreachable!()
+        fn core(&self) -> &ProviderCore {
+            &self.core
         }
     }
 
     #[test]
     fn transform_response_injects_shadow_on_valid_json() {
-        let provider = BareProvider;
+        let provider = BareProvider {
+            core: crate::test_utils::test_provider_core(),
+        };
         let input = br#"{"choices":[{"message":"hi"}]}"#;
         let output = provider.transform_response(input, "my-model");
         let val: serde_json::Value = serde_json::from_slice(&output).unwrap();
@@ -166,7 +187,9 @@ mod tests {
 
     #[test]
     fn transform_response_passes_through_invalid_json() {
-        let provider = BareProvider;
+        let provider = BareProvider {
+            core: crate::test_utils::test_provider_core(),
+        };
         let input = b"not json at all";
         let output = provider.transform_response(input, "my-model");
         assert_eq!(output, input);

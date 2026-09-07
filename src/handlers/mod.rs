@@ -6,7 +6,66 @@ pub mod providers;
 pub mod proxy;
 pub mod stats;
 
-use crate::error::AitError;
+use axum::{Json, http::StatusCode};
+use chrono::Utc;
+
+use crate::app::{AppState, acquire_gate};
+use crate::db::{AuditEvent, Database, DbError, RequestId};
+use crate::error::{AitError, internal_error};
+
+/// Record an admin action in the audit log.
+///
+/// Every provider / model / api-key handler writes the same event, so the
+/// shape lives here rather than being spelled out nine times.
+pub(crate) fn audit(
+    state: &AppState,
+    request_id: RequestId,
+    action: &str,
+    resource: &str,
+    resource_id: String,
+) {
+    state.log_manager.log_audit(AuditEvent {
+        timestamp: Utc::now(),
+        request_id: request_id.0,
+        action: action.to_string(),
+        resource: resource.to_string(),
+        resource_id,
+        detail: None,
+    });
+}
+
+/// Drop everything derived from a provider row that changed or went away.
+///
+/// `model_cache` entries carry the provider they resolved to, and a provider
+/// edit can flip `enabled` for all of them, so the per-model verdicts go too.
+pub(crate) fn invalidate_provider(state: &AppState, id: &str) {
+    state.provider_cache.remove(id);
+    state.model_cache.retain(|_, v| v.0.1.id != id);
+    state.negative_model_cache.clear();
+    state.invalidate_model_list();
+}
+
+/// Run a blocking DB call, mapping both failure layers to a response.
+///
+/// The two error steps are easy to mix up where they are spelled out: the
+/// outer one is the blocking pool failing (always a 500), the inner one is
+/// the query's own [`DbError`], which carries a real status (404/409).
+pub(crate) async fn db_call<T, F>(state: &AppState, f: F) -> Result<T, (StatusCode, Json<AitError>)>
+where
+    T: Send + 'static,
+    F: FnOnce(&Database) -> Result<T, DbError> + Send + 'static,
+{
+    let db = state.db.clone();
+    // Same gate as the proxy path's lookups: one of these occupies a blocking
+    // thread while it waits on SQLite, so an unthrottled burst of console
+    // polling would queue in front of the proxy's own auth and model lookups.
+    let permit = acquire_gate(&state.admin_db_permits).await?;
+    let result = crate::run_blocking(move || f(&db)).await;
+    drop(permit);
+    result
+        .map_err(internal_error)?
+        .map_err(|e| AitError::from_db_error(e).into_response())
+}
 
 pub(crate) fn validate_string(
     value: &str,

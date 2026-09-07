@@ -38,8 +38,12 @@ impl I18n {
             return;
         }
         self.0.lang.set(lang.to_string());
-        let translations = match self.0.cache.read().unwrap().get(lang) {
-            Some(cached) => cached.clone(),
+        // Clone the cached map out and let the read guard go before writing:
+        // a guard taken in a `match` scrutinee lives until the end of the whole
+        // `match`, so `write()` in the `None` arm would deadlock this thread.
+        let cached = self.0.cache.read().unwrap().get(lang).cloned();
+        let translations = match cached {
+            Some(cached) => cached,
             None => {
                 // Translations are embedded at build time (`include_str!`), so
                 // there is nothing to fetch over the network.

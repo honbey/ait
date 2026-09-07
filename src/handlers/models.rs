@@ -8,9 +8,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
-use crate::db::{AuditEvent, Model, ModelUpdate, RequestId};
-use crate::error::{AitError, internal_error, not_found};
-use crate::handlers::{model_name_chars, upstream_model_chars, uuid_chars, validate_string};
+use crate::db::{Model, ModelUpdate, RequestId};
+use crate::error::{AitError, not_found};
+use crate::handlers::{
+    audit, db_call, model_name_chars, upstream_model_chars, uuid_chars, validate_string,
+};
 
 // ── Model types ──
 
@@ -95,23 +97,13 @@ pub async fn create_model(
         created_at: chrono::DateTime::default(),
         updated_at: chrono::DateTime::default(),
     };
-    let db = state.db.clone();
-    let inserted = crate::run_blocking(move || db.insert_model(model))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?;
+    let inserted = db_call(&state, move |db| db.insert_model(model)).await?;
 
     // The name may have been cached as unknown while it did not exist yet;
     // without this the new model would keep 404ing until the entry expired.
     state.negative_model_cache.remove(&inserted.name);
-    state.log_manager.log_audit(AuditEvent {
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        action: "create".into(),
-        resource: "model".into(),
-        resource_id: inserted.name.clone(),
-        detail: None,
-    });
+    state.invalidate_model_list();
+    audit(&state, request_id, "create", "model", inserted.name.clone());
 
     Ok((StatusCode::CREATED, Json(ModelResponse::from(inserted))))
 }
@@ -119,11 +111,7 @@ pub async fn create_model(
 pub async fn list_models(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ModelResponse>>, (StatusCode, Json<AitError>)> {
-    let db = state.db.clone();
-    let models = crate::run_blocking(move || db.list_models())
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?;
+    let models = db_call(&state, move |db| db.list_models()).await?;
     Ok(Json(models.into_iter().map(ModelResponse::from).collect()))
 }
 
@@ -131,12 +119,9 @@ pub async fn get_model(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<ModelResponse>, (StatusCode, Json<AitError>)> {
-    let db = state.db.clone();
     let name_clone = name.clone();
-    let model = crate::run_blocking(move || db.get_model(&name_clone))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?
+    let model = db_call(&state, move |db| db.get_model(&name_clone))
+        .await?
         .ok_or_else(|| not_found(format!("Model '{}' not found", name)))?;
 
     Ok(Json(ModelResponse::from(model)))
@@ -147,25 +132,14 @@ pub async fn delete_model(
     Extension(request_id): Extension<RequestId>,
     Path(name): Path<String>,
 ) -> Result<(StatusCode,), (StatusCode, Json<AitError>)> {
-    let db = state.db.clone();
     let name_clone = name.clone();
-    if !crate::run_blocking(move || db.delete_model(&name_clone))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?
-    {
+    if !db_call(&state, move |db| db.delete_model(&name_clone)).await? {
         return Err(not_found(format!("Model '{}' not found", name)));
     }
 
     state.model_cache.remove(&name);
-    state.log_manager.log_audit(AuditEvent {
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        action: "delete".into(),
-        resource: "model".into(),
-        resource_id: name,
-        detail: None,
-    });
+    state.invalidate_model_list();
+    audit(&state, request_id, "delete", "model", name);
 
     Ok((StatusCode::NO_CONTENT,))
 }
@@ -191,24 +165,14 @@ pub async fn update_model(
         upstream_model,
         enabled: input.enabled,
     };
-    let db = state.db.clone();
-    let model = crate::run_blocking(move || db.update_model(&updates))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?;
+    let model = db_call(&state, move |db| db.update_model(&updates)).await?;
 
     state.model_cache.remove(&model_name);
     // Re-enabling a disabled model has to clear the "unknown" verdict too,
     // otherwise the model stays invisible for the rest of the negative TTL.
     state.negative_model_cache.remove(&model_name);
-    state.log_manager.log_audit(AuditEvent {
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        action: "update".into(),
-        resource: "model".into(),
-        resource_id: model_name,
-        detail: None,
-    });
+    state.invalidate_model_list();
+    audit(&state, request_id, "update", "model", model_name);
 
     Ok(Json(ModelResponse::from(model)))
 }

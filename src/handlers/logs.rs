@@ -7,7 +7,10 @@ use serde::Deserialize;
 
 use crate::app::AppState;
 use crate::db::analytics::AnalyticsError;
-use crate::db::models::{PaginatedResponse, ProxyLogEntryResponse, ProxyLogQueryParams};
+use crate::db::models::{
+    MAX_LOG_OFFSET_ROWS, MAX_LOG_PER_PAGE, PaginatedResponse, ProxyLogEntryResponse,
+    ProxyLogQueryParams,
+};
 use crate::error::AitError;
 
 #[derive(Deserialize)]
@@ -27,21 +30,11 @@ pub struct ProxyLogQuery {
     pub client_ip: Option<String>,
 }
 
-const MAX_PER_PAGE: u64 = 100;
-/// Upper bound on the rows an OFFSET scan may skip. `LIMIT ? OFFSET ?` still
-/// materializes every skipped row — measured at ~0.9s per 1M rows with DuckDB
-/// itself unoptimized, so an unbounded page request is an unauthenticated way
-/// to pin both analytics workers and delay a concurrent `/api/stats` past its
-/// timeout. Offsets are kept rather than keyset cursors because the logs UI
-/// needs page numbers and a total count, so this cap is what bounds the scan;
-/// older rows stay reachable through the date filters.
-const MAX_OFFSET_ROWS: u64 = 100_000;
-
 pub async fn list_proxy_logs(
     State(state): State<AppState>,
     Query(q): Query<ProxyLogQuery>,
 ) -> Result<Json<PaginatedResponse<ProxyLogEntryResponse>>, (StatusCode, Json<AitError>)> {
-    let per_page = q.per_page.unwrap_or(20).clamp(1, MAX_PER_PAGE);
+    let per_page = q.per_page.unwrap_or(20).clamp(1, MAX_LOG_PER_PAGE);
     // Saturating arithmetic absorbs a `page` near u64::MAX; the skip is then
     // capped, and `page` is re-derived from it so the response names the page
     // that was actually served (the UI shows it next to the total).
@@ -49,7 +42,7 @@ pub async fn list_proxy_logs(
     let offset = requested_page
         .saturating_sub(1)
         .saturating_mul(per_page)
-        .min(MAX_OFFSET_ROWS);
+        .min(MAX_LOG_OFFSET_ROWS);
     let page = offset / per_page + 1;
 
     if let Some(ts) = q.start_ts
@@ -250,10 +243,10 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status, StatusCode::OK);
-        // The skip is capped at MAX_OFFSET_ROWS; the echoed page is the one
+        // The skip is capped at MAX_LOG_OFFSET_ROWS; the echoed page is the one
         // that was actually served, so the UI's indicator cannot claim a page
         // the backend refused to scan to.
-        assert_eq!(resp.json["page"], MAX_OFFSET_ROWS / 100 + 1);
+        assert_eq!(resp.json["page"], MAX_LOG_OFFSET_ROWS / 100 + 1);
         assert_eq!(resp.json["per_page"], 100);
     }
 

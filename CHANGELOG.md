@@ -1,5 +1,17 @@
 # 更新日志
 
+## [v0.2.2] - Unreleased
+
+### 修复
+
+- **DB 闸门饱和改为返回 503** — 代理路径（API Key 校验、模型解析、`/v1/models`）与 admin 路径（`db_call`）的并发闸门占满后，此前会一直排队到 `run_blocking` 的 30s 截止才报错，客户端表现为请求长时间无响应。现在等待闸门超过 5s 即返回 `503 service_unavailable`，可直接重试
+- **admin 路径新增并发闸门** — `/api/*` 的 15 处 `db_call` 此前没有任何闸门，控制台轮询 `/api/data/*` 可占满阻塞池并把代理路径挤到排队。三个闸门（auth / model / admin）的宽度现在统一由阻塞池与 SQLite 连接数推导（默认 auth、model 各 10，admin 5），并随 `database.reader_pool_size` 变化
+- **admin 请求 60s 上限** — `/api/*` 超过 60s 未完成即返回 408。此前没有整体上限，卡住的请求会一直持有连接直到客户端放弃。底下每一步本就有界（`run_blocking` 30s、DuckDB `analytics_timeout_secs`），所以这一层只在那些都没兜住时才触发
+
+### 优化
+
+- **静态资源缓存策略** — Trunk 加过哈希的产物（WASM 包、Tailwind 样式表）现在带 `Cache-Control: public, max-age=31536000, immutable`；`index.html` 与 `copy-file` 复制的资源（`echarts.min.js`、Font Awesome、locale）保持 `no-cache`，因为它们的名字固定而内容会随发布变化。API 与代理响应改为 `no-store`；流式响应沿用其原有的 `no-cache`
+
 ## [v0.2.1] - 2026-09-05
 
 ### Breaking Changes

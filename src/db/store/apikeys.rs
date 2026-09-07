@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::utils::mask_api_key;
 
 use super::{
-    ApiKey, ApiKeyInfo, ApiKeyUpdate, Database, DbError, hash_key, row_to_api_key,
+    ApiKey, ApiKeyInfo, ApiKeyUpdate, Database, DbError, hash_key, required_row, row_to_api_key,
     row_to_api_key_info, to_storage,
 };
 
@@ -100,12 +100,15 @@ impl Database {
     pub fn get_api_key_by_raw(&self, api_key: &str) -> Result<Option<ApiKeyInfo>, DbError> {
         let api_hash = hash_key(api_key);
         let conn = self.lock_reader();
-        let result = conn.query_row(
-            "SELECT id, name, enabled, expires_at, created_at
+        // `prepare_cached`: every uncached request authenticates through here,
+        // with the same SQL and only the hash bound differently.
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, name, enabled, expires_at, created_at
              FROM api_keys WHERE key_hash = ?1",
-            params![api_hash],
-            row_to_api_key_info,
-        );
+            )
+            .map_err(to_storage)?;
+        let result = stmt.query_row(params![api_hash], row_to_api_key_info);
         match result {
             Ok(info) => Ok(Some(info)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -114,23 +117,31 @@ impl Database {
     }
 
     pub fn delete_api_key(&self, key_id: &str) -> Result<String, DbError> {
-        let conn = self.lock_writer();
+        let mut conn = self.lock_writer();
+        // One transaction so the row cannot disappear between reading its hash
+        // and deleting it.
+        //
+        // Left untested on purpose: the writer is a single exclusive
+        // connection, so two deletes cannot interleave and both orderings
+        // look identical from outside - a test would pass with or without
+        // this. It is here for a future with more than one writer, and
+        // should gain a test at the point that becomes reachable.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(to_storage)?;
 
-        let hash: String = conn
-            .query_row(
+        let hash: String = required_row(
+            tx.query_row(
                 "SELECT key_hash FROM api_keys WHERE id = ?1",
                 params![key_id],
                 |row| row.get(0),
-            )
-            .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => {
-                    DbError::NotFound("API key not found".to_string())
-                }
-                _ => DbError::Storage(e.to_string()),
-            })?;
+            ),
+            "API key not found".to_string(),
+        )?;
 
-        conn.execute("DELETE FROM api_keys WHERE id = ?1", params![key_id])
+        tx.execute("DELETE FROM api_keys WHERE id = ?1", params![key_id])
             .map_err(to_storage)?;
+        tx.commit().map_err(to_storage)?;
 
         Ok(hash)
     }
@@ -142,21 +153,15 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(to_storage)?;
 
-        let mut api_key = {
-            let result = tx.query_row(
+        let mut api_key = required_row(
+            tx.query_row(
                 "SELECT id, key_hash, display, name, created_at, updated_at, enabled, expires_at
                  FROM api_keys WHERE id = ?1",
                 params![updates.id],
                 row_to_api_key,
-            );
-            match result {
-                Ok(k) => k,
-                Err(rusqlite::Error::QueryReturnedNoRows) => {
-                    return Err(DbError::NotFound("API key not found".to_string()));
-                }
-                Err(e) => return Err(DbError::Storage(e.to_string())),
-            }
-        };
+            ),
+            "API key not found".to_string(),
+        )?;
 
         if let Some(name) = &updates.name {
             api_key.name = name.clone();
@@ -164,6 +169,8 @@ impl Database {
         if let Some(enabled) = updates.enabled {
             api_key.enabled = enabled;
         }
+        // The handler maps a missing `expires_at` to the epoch, and sending the
+        // epoch is how the UI clears an expiry, so 0 means "no expiry" here.
         api_key.expires_at = match updates.expires_at {
             None => api_key.expires_at,
             Some(dt) if dt.timestamp() == 0 => None,

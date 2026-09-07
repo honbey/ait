@@ -1,6 +1,5 @@
 // Developed against llama.cpp b9823
-use super::{ProviderCore, UpstreamProvider, inject_default_shadow};
-use reqwest::Client;
+use super::{ProviderCore, UpstreamProvider, transform_with};
 
 pub struct LlamacppProvider {
     core: ProviderCore,
@@ -18,26 +17,12 @@ fn remove_timings(v: &mut serde_json::Value) {
     }
 }
 
-#[async_trait::async_trait]
 impl UpstreamProvider for LlamacppProvider {
-    fn transform_response(&self, body: &[u8], model_name: &str) -> Vec<u8> {
-        let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
-            return body.to_vec();
-        };
-        inject_default_shadow(&mut val, model_name);
-        remove_timings(&mut val);
-        serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec())
+    fn core(&self) -> &ProviderCore {
+        &self.core
     }
 
-    async fn build_request(
-        &self,
-        _client: &Client,
-        body: serde_json::Value,
-        stream: bool,
-        upstream_model: &str,
-        upstream_path: &str,
-    ) -> Result<reqwest::Request, String> {
-        self.core
-            .finalize_request(body, stream, upstream_model, upstream_path)
+    fn transform_response(&self, body: &[u8], model_name: &str) -> Vec<u8> {
+        transform_with(body, model_name, remove_timings)
     }
 }

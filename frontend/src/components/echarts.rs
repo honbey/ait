@@ -71,6 +71,62 @@ impl Chart {
     }
 }
 
+fn rejected(reason: &str) -> js_sys::Promise {
+    js_sys::Promise::reject(&JsValue::from_str(reason))
+}
+
+/// Inject the ECharts `<script>` and return a promise for it.
+///
+/// Every step that can fail yields an already-rejected promise instead of
+/// panicking: a WASM panic here would take the whole console down, while a
+/// rejection just leaves the charts unrendered.
+fn inject_echarts_script() -> js_sys::Promise {
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return rejected("no window or document");
+    };
+    let Ok(element) = document.create_element("script") else {
+        return rejected("could not create a script element");
+    };
+    let Ok(script): Result<web_sys::HtmlScriptElement, _> = element.dyn_into() else {
+        return rejected("script element has the wrong type");
+    };
+    script.set_src("/echarts.min.js");
+
+    js_sys::Promise::new(&mut |resolve: js_sys::Function, reject: js_sys::Function| {
+        // The onerror closure below takes the captured one, so keep a handle
+        // for the case where the document has no <head> at all.
+        let reject_without_head = reject.clone();
+        let onload_s = script.clone();
+        let onload = Closure::once(move || {
+            // Clear handlers so the script element stops referencing the
+            // closures, letting GC reclaim them.
+            onload_s.set_onload(None);
+            onload_s.set_onerror(None);
+            let _ = resolve.call0(&JsValue::UNDEFINED);
+        });
+        script.set_onload(Some(onload.as_ref().unchecked_ref()));
+        onload.forget();
+
+        let onerror_s = script.clone();
+        let onerror = Closure::once(move || {
+            onerror_s.set_onload(None);
+            onerror_s.set_onerror(None);
+            let _ = reject.call0(&JsValue::UNDEFINED);
+        });
+        script.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+        onerror.forget();
+
+        match document.head() {
+            Some(head) => {
+                let _ = head.append_child(script.as_ref());
+            }
+            None => {
+                let _ = reject_without_head.call0(&JsValue::UNDEFINED);
+            }
+        }
+    })
+}
+
 async fn ensure_echarts_loaded() -> bool {
     if js_sys::Reflect::has(&js_sys::global(), &"echarts".into()).unwrap_or(false) {
         return true;
@@ -78,39 +134,7 @@ async fn ensure_echarts_loaded() -> bool {
 
     let promise = ECHARTS_READY.with(|cell| {
         cell.borrow_mut()
-            .get_or_insert_with(|| {
-                let document = web_sys::window().unwrap().document().unwrap();
-                let s: web_sys::HtmlScriptElement = document
-                    .create_element("script")
-                    .unwrap()
-                    .dyn_into()
-                    .expect("expected HtmlScriptElement");
-                s.set_src("/echarts.min.js");
-
-                js_sys::Promise::new(&mut |resolve: js_sys::Function, reject: js_sys::Function| {
-                    let onload_s = s.clone();
-                    let onload = Closure::once(move || {
-                        // Clear handlers so the script element stops
-                        // referencing the closures, letting GC reclaim them.
-                        onload_s.set_onload(None);
-                        onload_s.set_onerror(None);
-                        let _ = resolve.call0(&JsValue::UNDEFINED);
-                    });
-                    s.set_onload(Some(onload.as_ref().unchecked_ref()));
-                    onload.forget();
-
-                    let onerror_s = s.clone();
-                    let onerror = Closure::once(move || {
-                        onerror_s.set_onload(None);
-                        onerror_s.set_onerror(None);
-                        let _ = reject.call0(&JsValue::UNDEFINED);
-                    });
-                    s.set_onerror(Some(onerror.as_ref().unchecked_ref()));
-                    onerror.forget();
-
-                    let _ = document.head().unwrap().append_child(s.as_ref());
-                })
-            })
+            .get_or_insert_with(inject_echarts_script)
             .clone()
     });
 
@@ -174,6 +198,13 @@ pub fn use_chart(node: NodeRef<leptos::html::Div>) -> RwSignal<Option<Chart>> {
                                     if alive_cb.load(Ordering::Relaxed) {
                                         if let Some(c) = Chart::init(&cb_el) {
                                             chart_cb.set(Some(c));
+                                        } else {
+                                            // The global is there but `init`
+                                            // failed (a mismatched build).
+                                            // Release the flag so a later
+                                            // resize retries, instead of the
+                                            // chart staying unset forever.
+                                            loading_cb.store(false, Ordering::Relaxed);
                                         }
                                     } else if let Some(c) = Chart::init(&cb_el) {
                                         c.dispose();
@@ -188,7 +219,11 @@ pub fn use_chart(node: NodeRef<leptos::html::Div>) -> RwSignal<Option<Chart>> {
             );
 
             let f: &js_sys::Function = cb.as_ref().unchecked_ref::<js_sys::Function>();
-            let ro = web_sys::ResizeObserver::new(f).expect("ResizeObserver::new failed");
+            // Browsers without ResizeObserver (Safari < 13.1) get no chart
+            // rather than a panic; the chart simply stays unrendered.
+            let Ok(ro) = web_sys::ResizeObserver::new(f) else {
+                return;
+            };
             let el_ref: &web_sys::Element = el.as_ref();
             ro.observe(el_ref);
             observer.set_value(Some(ro));
@@ -208,6 +243,9 @@ pub fn use_chart(node: NodeRef<leptos::html::Div>) -> RwSignal<Option<Chart>> {
                         if alive.load(Ordering::Relaxed) {
                             if let Some(c) = Chart::init(&el_init) {
                                 chart.set(Some(c));
+                            } else {
+                                // Same reset as the resize path above.
+                                loading.store(false, Ordering::Relaxed);
                             }
                         } else if let Some(c) = Chart::init(&el_init) {
                             c.dispose();

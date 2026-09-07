@@ -25,8 +25,12 @@ use crate::storage;
 use crate::{t, tr, trs, ts};
 use leptos::logging;
 
-const PT_KEY: &str = "ait_provider_types";
-const PT_TS_KEY: &str = "ait_provider_types_ts";
+/// Cache keys carry the crate version: the list is a Rust enum on the backend,
+/// so it only changes when the backend is redeployed - and a redeploy ships a
+/// rebuilt frontend with a new version, which misses this cache on first load
+/// instead of serving a stale list for the rest of the TTL.
+const PT_KEY: &str = concat!("ait_provider_types@", env!("CARGO_PKG_VERSION"));
+const PT_TS_KEY: &str = concat!("ait_provider_types_ts@", env!("CARGO_PKG_VERSION"));
 const PT_TTL_MS: f64 = 3_600_000.0;
 
 type ProviderModal = EntityModal<Provider>;
@@ -35,7 +39,6 @@ type ProviderModal = EntityModal<Provider>;
 struct ProvidersStore {
     #[store(key: String = |p: &Provider| p.id.clone())]
     items: Vec<Provider>,
-    error: Option<String>,
 }
 
 #[component]
@@ -74,13 +77,10 @@ pub fn ProvidersPage() -> impl IntoView {
 
     let providers_rsc = LocalResource::new(|| async move { api::fetch_providers().await });
 
-    let _sync_store = Effect::new(move |_| match providers_rsc.get() {
-        Some(Ok(items)) => {
+    let _sync_store = Effect::new(move |_| {
+        if let Some(Ok(items)) = providers_rsc.get() {
             state.items().patch(items);
-            state.error().set(None);
         }
-        Some(Err(ref e)) => state.error().set(Some(e.to_string())),
-        None => {}
     });
 
     let on_close = move || modal.set(ProviderModal::Closed);
@@ -228,29 +228,8 @@ pub fn ProvidersPage() -> impl IntoView {
                     .into_any()
             }
             ProviderModal::Delete(provider) => {
-                let prov_id = provider.id().read_untracked().to_owned();
-                let item_id = prov_id.clone();
-                let action: Action<(), Result<(), String>> = Action::new_local({
-                    let pid = prov_id.clone();
-                    move |_: &()| {
-                        let n = pid.clone();
-                        async move { api::delete_provider(&n).await.map_err(|e| e.to_string()) }
-                    }
-                });
-                let on_success = move || {
-                    state.items().write().retain(|p| p.id != prov_id);
-                    on_close();
-                };
-                view! {
-                    <DeleteConfirmModal
-                        entity_name=Box::new(t!(Providers))
-                        item_name=item_id
-                        action
-                        on_close
-                        on_success
-                    />
-                }
-                    .into_any()
+                let id = provider.id().read_untracked().to_owned();
+                view! { <ProviderDeleteModal id state on_close /> }.into_any()
             }
             ProviderModal::Detail(prov) => {
                 view! { <ProviderDetailModal provider=prov provider_types_resource on_close /> }
@@ -258,6 +237,44 @@ pub fn ProvidersPage() -> impl IntoView {
             }
             ProviderModal::Closed => ().into_any(),
         }}
+    }
+}
+
+/// Owns the delete action.
+///
+/// A component rather than a branch of the page's render closure: an `Action`
+/// built there is not disposed when the modal closes, so every open/close
+/// leaves another one in the page's arena until the page itself is left.
+#[component]
+fn ProviderDeleteModal(
+    id: String,
+    state: Store<ProvidersStore>,
+    on_close: impl Fn() + 'static + Clone + Send,
+) -> impl IntoView {
+    let action: Action<(), Result<(), String>> = Action::new_local({
+        let id = id.clone();
+        move |_: &()| {
+            let id = id.clone();
+            async move { api::delete_provider(&id).await.map_err(|e| e.to_string()) }
+        }
+    });
+    let on_success = {
+        let id = id.clone();
+        let on_close = on_close.clone();
+        move || {
+            state.items().write().retain(|p| p.id != id);
+            on_close();
+        }
+    };
+
+    view! {
+        <DeleteConfirmModal
+            entity_name=Box::new(t!(Providers))
+            item_name=id
+            action
+            on_close
+            on_success
+        />
     }
 }
 

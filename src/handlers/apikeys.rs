@@ -8,9 +8,9 @@ use serde::Deserialize;
 use std::sync::atomic::Ordering;
 
 use crate::app::AppState;
-use crate::db::{ApiKeyUpdate, AuditEvent, RequestId};
-use crate::error::{AitError, internal_error};
-use crate::handlers::{ident_chars, validate_string};
+use crate::db::{ApiKeyUpdate, RequestId};
+use crate::error::AitError;
+use crate::handlers::{audit, db_call, ident_chars, validate_string};
 
 #[derive(Deserialize)]
 pub struct CreateApiKeyRequest {
@@ -44,20 +44,9 @@ pub async fn create_api_key(
         .transpose()?;
 
     let name = validate_string(&input.name, "name", 128, ident_chars)?;
-    let db = state.db.clone();
-    let (stored, raw_key) = crate::run_blocking(move || db.insert_api_key(&name, expires_at))
-        .await
-        .map_err(internal_error)?
-        .map_err(internal_error)?;
+    let (stored, raw_key) = db_call(&state, move |db| db.insert_api_key(&name, expires_at)).await?;
 
-    state.log_manager.log_audit(AuditEvent {
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        action: "create".into(),
-        resource: "api_key".into(),
-        resource_id: stored.id.clone(),
-        detail: None,
-    });
+    audit(&state, request_id, "create", "api_key", stored.id.clone());
 
     Ok((
         StatusCode::CREATED,
@@ -76,11 +65,7 @@ pub async fn create_api_key(
 pub async fn list_api_keys(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ApiKeyResponse>>, (StatusCode, Json<AitError>)> {
-    let db = state.db.clone();
-    let keys = crate::run_blocking(move || db.list_api_keys())
-        .await
-        .map_err(internal_error)?
-        .map_err(internal_error)?;
+    let keys = db_call(&state, move |db| db.list_api_keys()).await?;
 
     let items: Vec<ApiKeyResponse> = keys
         .into_iter()
@@ -102,12 +87,8 @@ pub async fn delete_api_key(
     Extension(request_id): Extension<RequestId>,
     Path(key): Path<String>,
 ) -> Result<(StatusCode,), (StatusCode, Json<AitError>)> {
-    let db = state.db.clone();
     let key_clone = key.clone();
-    let hash = crate::run_blocking(move || db.delete_api_key(&key_clone))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?;
+    let hash = db_call(&state, move |db| db.delete_api_key(&key_clone)).await?;
     state.api_key_cache.remove(&hash);
     // Invalidate every lookup already in flight: those read the row before the
     // delete and would otherwise cache a key that no longer exists, keeping it
@@ -115,14 +96,7 @@ pub async fn delete_api_key(
     // window - its TTL is far shorter than the entry it has to outlive.
     state.key_revision.fetch_add(1, Ordering::AcqRel);
 
-    state.log_manager.log_audit(AuditEvent {
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        action: "delete".into(),
-        resource: "api_key".into(),
-        resource_id: key,
-        detail: None,
-    });
+    audit(&state, request_id, "delete", "api_key", key);
 
     Ok((StatusCode::NO_CONTENT,))
 }
@@ -166,11 +140,7 @@ pub async fn update_api_key(
             })
             .transpose()?,
     };
-    let db = state.db.clone();
-    let (updated, hash) = crate::run_blocking(move || db.update_api_key(&updates))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?;
+    let (updated, hash) = db_call(&state, move |db| db.update_api_key(&updates)).await?;
     state.api_key_cache.remove(&hash);
     // Re-enabling a key that was rejected while disabled must also drop the
     // negative entry, or it stays locked out until NEGATIVE_CACHE_TTL expires.
@@ -179,14 +149,7 @@ pub async fn update_api_key(
     // entry must say, so drop any in-flight lookup that read the old row.
     state.key_revision.fetch_add(1, Ordering::AcqRel);
 
-    state.log_manager.log_audit(AuditEvent {
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        action: "update".into(),
-        resource: "api_key".into(),
-        resource_id: key_id,
-        detail: None,
-    });
+    audit(&state, request_id, "update", "api_key", key_id);
 
     Ok(Json(ApiKeyResponse {
         id: updated.id.clone(),

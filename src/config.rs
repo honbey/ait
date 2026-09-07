@@ -123,9 +123,14 @@ pub struct LogConfig {
     pub axum: String,
     pub tower_http_trace: String,
     pub analytics_timeout_secs: u64,
+    /// Deadline for one `/api/data/proxy-log` page, in seconds. The list query
+    /// counts and sorts over the filtered table, so it needs a longer leash
+    /// than the fixed aggregates covered by `analytics_timeout_secs`.
+    pub proxy_log_timeout_secs: u64,
     /// Workers draining the analytics queue. Each owns a DuckDB connection, so
-    /// this caps concurrent analytics queries; a request that finds them all
-    /// busy waits and fails with 503 after `analytics_timeout_secs`.
+    /// this caps concurrent analytics queries; the queue in front of them is
+    /// bounded too, and a request arriving with no room is refused with 429
+    /// rather than waiting for a worker to free up.
     pub analytics_workers: usize,
     /// Memory ceiling for the log/analytics database, in MiB. DuckDB otherwise
     /// sizes itself from the memory it can see, which inside a container is the
@@ -243,13 +248,206 @@ pub struct SecurityConfig {
 /// anything larger would wrap or panic inside `Duration::days`.
 const MAX_RETENTION_DAYS: u64 = 36_500;
 
-/// Reject a duration whose zero form means "no wait" at every consumer:
-/// `Duration::from_secs(0)` is accepted everywhere but makes
-/// `tokio::time::interval` panic, the log worker's `recv_timeout` spin on an
-/// empty channel, and a proxied request fail the moment it is issued.
-fn require_positive_secs(secs: u64, key: &str) -> Result<(), ConfigError> {
-    if secs == 0 {
-        return Err(ConfigError::Message(format!("{key} must be >= 1")));
+/// Upper bound for `log.channel_cap`. The log worker allocates the whole
+/// bounded channel up front, so an unbounded value is an unbounded startup
+/// allocation.
+const MAX_CHANNEL_CAP: u64 = 100_000;
+
+/// Upper bound for `log.flush_batch`. The worker pre-sizes its batch buffer to
+/// this, and it is also the granularity at which events become durable, so
+/// past this point a larger value costs memory without buying throughput.
+const MAX_FLUSH_BATCH: u64 = 10_000;
+
+/// Upper bounds that are not `u64::MAX`, named so [`RANGES`] reads as a table.
+///
+/// `MAX_ANALYTICS_WORKERS` matches the clamp in `Analytics::new`, which keeps
+/// the worker count bounded even for a config that bypassed this check.
+const MAX_READER_POOL: u64 = 32;
+const MAX_ANALYTICS_WORKERS: u64 = 8;
+const MAX_PROMPT_DIVISOR: u64 = 5;
+
+/// Numeric bounds enforced at startup, as `(key, accessor, min, max)`.
+///
+/// Every entry is a value the process cannot run with: a zero that every
+/// consumer reads as "do not wait" (`interval(0)` panics, `recv_timeout(0)`
+/// spins, a zero HTTP timeout fails each request as it is issued), or a size
+/// large enough to be an unbounded allocation.
+///
+/// `u64::MAX` means no upper bound; [`bounds_message`] leaves it out of the
+/// error rather than printing an eighteen-digit number.
+///
+/// Settings whose zero form is a documented "off" are deliberately absent, and
+/// so is `log.retention_days`, which accepts 0: `proxy.sse_max_duration_secs`,
+/// `proxy.max_request_body_bytes`, `proxy.max_response_body_bytes` and
+/// `log.duckdb_query_timeout_secs` all read 0 as "no cap" / "no watchdog".
+type Range = (&'static str, fn(&ConfigApp) -> u64, u64, u64);
+
+const RANGES: &[Range] = &[
+    (
+        "log.retention_every",
+        |c| c.log.retention_every,
+        1,
+        u64::MAX,
+    ),
+    (
+        "server.cache_cleanup_interval_secs",
+        |c| c.server.cache_cleanup_interval_secs,
+        1,
+        u64::MAX,
+    ),
+    // Zero would let the shutdown watcher force an exit before in-flight
+    // requests finish, so graceful shutdown silently stops being graceful.
+    (
+        "server.graceful_timeout_secs",
+        |c| c.server.graceful_timeout_secs,
+        1,
+        u64::MAX,
+    ),
+    // Zero disables every bounded cache, and `pinned_client` then builds a new
+    // `reqwest::Client` - with its own connection pool - for every request.
+    (
+        "server.cache_max_entries",
+        |c| c.server.cache_max_entries,
+        1,
+        u64::MAX,
+    ),
+    (
+        "log.flush_interval_secs",
+        |c| c.log.flush_interval_secs,
+        1,
+        u64::MAX,
+    ),
+    ("log.channel_cap", |c| c.log.channel_cap, 1, MAX_CHANNEL_CAP),
+    ("log.flush_batch", |c| c.log.flush_batch, 1, MAX_FLUSH_BATCH),
+    (
+        "log.analytics_timeout_secs",
+        |c| c.log.analytics_timeout_secs,
+        1,
+        u64::MAX,
+    ),
+    (
+        "log.proxy_log_timeout_secs",
+        |c| c.log.proxy_log_timeout_secs,
+        1,
+        u64::MAX,
+    ),
+    (
+        "log.duckdb_memory_limit_mb",
+        |c| c.log.duckdb_memory_limit_mb,
+        1,
+        u64::MAX,
+    ),
+    ("log.duckdb_threads", |c| c.log.duckdb_threads, 1, u64::MAX),
+    (
+        "log.analytics_workers",
+        |c| c.log.analytics_workers as u64,
+        1,
+        MAX_ANALYTICS_WORKERS,
+    ),
+    (
+        "log.retention_days",
+        |c| c.log.retention_days,
+        0,
+        MAX_RETENTION_DAYS,
+    ),
+    (
+        "database.reader_pool_size",
+        |c| c.database.reader_pool_size as u64,
+        1,
+        MAX_READER_POOL,
+    ),
+    ("proxy.timeout_secs", |c| c.proxy.timeout_secs, 1, u64::MAX),
+    (
+        "proxy.sse_idle_timeout_secs",
+        |c| c.proxy.sse_idle_timeout_secs,
+        1,
+        u64::MAX,
+    ),
+    (
+        "proxy.connect_timeout_secs",
+        |c| c.proxy.connect_timeout_secs,
+        1,
+        u64::MAX,
+    ),
+    (
+        "proxy.prompt_token_divisor",
+        |c| c.proxy.prompt_token_divisor,
+        1,
+        MAX_PROMPT_DIVISOR,
+    ),
+];
+
+/// Checks that are not a numeric bound.
+///
+/// Kept apart from [`RANGES`] because each one reads more than one field, or
+/// rejects a shape rather than a magnitude.
+type CrossFieldCheck = fn(&ConfigApp) -> Result<(), String>;
+
+const CROSS_FIELD_CHECKS: &[CrossFieldCheck] =
+    &[check_loki_credentials, check_cors_origins, check_bind_host];
+
+fn bounds_message(key: &str, min: u64, max: u64) -> String {
+    if max == u64::MAX {
+        format!("{key} must be >= {min}")
+    } else {
+        format!("{key} must be between {min} and {max}")
+    }
+}
+
+/// Half a credential pair would ship logs with no auth header at all, which is
+/// worse than refusing to start.
+fn check_loki_credentials(config: &ConfigApp) -> Result<(), String> {
+    let credentials = &config.log.loki;
+    if credentials.basic_auth_user.is_some() != credentials.basic_auth_password.is_some() {
+        return Err(
+            "log.loki.basic_auth_user and log.loki.basic_auth_password must be \
+             set together (or neither)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// An origin is compared against the request's `Origin` header verbatim, so a
+/// bare host name silently never matches, and an entry carrying a control
+/// character would panic when `main` parses it into a `HeaderValue`. Reflecting
+/// any origin while allowing credentials would let any site read authenticated
+/// responses.
+fn check_cors_origins(config: &ConfigApp) -> Result<(), String> {
+    let origins = &config.security.cors_allowed_origins;
+    if config.security.cors_allow_credentials && origins.iter().any(|o| o == "*") {
+        return Err(
+            "security.cors_allowed_origins = [\"*\"] cannot be combined with \
+             security.cors_allow_credentials = true: it reflects any Origin \
+             while allowing credentials. List explicit origins instead."
+                .to_string(),
+        );
+    }
+    for origin in origins {
+        let usable = origin == "*"
+            || reqwest::Url::parse(origin)
+                .map(|u| matches!(u.scheme(), "http" | "https"))
+                .unwrap_or(false);
+        if !usable {
+            return Err(format!(
+                "security.cors_allowed_origins contains '{origin}', which is not a \
+                 valid origin; use '*' or an absolute http(s) URL such as \
+                 'https://app.example.com'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `main` builds the bind address by concatenating host and port into a
+/// `SocketAddr`, which only accepts a literal IP - a host name would panic
+/// there, after the config was accepted.
+fn check_bind_host(config: &ConfigApp) -> Result<(), String> {
+    if config.server.host.parse::<std::net::IpAddr>().is_err() {
+        return Err(format!(
+            "server.host must be an IP address, got '{}'",
+            config.server.host
+        ));
     }
     Ok(())
 }
@@ -282,6 +480,7 @@ impl ConfigApp {
             .set_default("log.axum", "info")?
             .set_default("log.tower_http_trace", "info")?
             .set_default("log.analytics_timeout_secs", 10u64)?
+            .set_default("log.proxy_log_timeout_secs", 30u64)?
             .set_default("log.analytics_workers", 2u64)?
             .set_default("log.duckdb_memory_limit_mb", 512u64)?
             .set_default("log.duckdb_threads", 2u64)?
@@ -305,109 +504,27 @@ impl ConfigApp {
             .build()?
             .try_deserialize()?;
 
-        // `is_multiple_of(0)` panics and would kill the log worker thread
-        if app.log.retention_every == 0 {
-            return Err(ConfigError::Message(
-                "log.retention_every must be >= 1 (0 crashes the log worker)".to_string(),
-            ));
-        }
-
-        // Division by zero in the prompt-token estimate would panic in the
-        // proxy hot path; outside 1..=5 the estimate is meaningless anyway.
-        if !(1..=5).contains(&app.proxy.prompt_token_divisor) {
-            return Err(ConfigError::Message(
-                "proxy.prompt_token_divisor must be between 1 and 5".to_string(),
-            ));
-        }
-
-        // Every consumer treats 0 as "do not wait", which is never the intent:
-        // the cache cleanup task panics on `interval(0)`, the log worker spins
-        // on `recv_timeout(0)`, and a zero HTTP timeout fails each request as
-        // soon as it is applied.
-        for (secs, key) in [
-            (
-                app.server.cache_cleanup_interval_secs,
-                "server.cache_cleanup_interval_secs",
-            ),
-            (app.log.flush_interval_secs, "log.flush_interval_secs"),
-            (app.proxy.timeout_secs, "proxy.timeout_secs"),
-            (
-                app.proxy.sse_idle_timeout_secs,
-                "proxy.sse_idle_timeout_secs",
-            ),
-            (app.proxy.connect_timeout_secs, "proxy.connect_timeout_secs"),
-        ] {
-            require_positive_secs(secs, key)?;
-        }
-
-        // A zero-capacity sync channel is a rendezvous channel: every event is
-        // dropped whenever the worker is busy flushing.
-        if app.log.channel_cap == 0 {
-            return Err(ConfigError::Message(
-                "log.channel_cap must be >= 1".to_string(),
-            ));
-        }
-
-        // Bounded rather than merely positive. A pool sized from a request
-        // would hand out a SQLite connection per caller and defeat the point
-        // of pooling; unbounded DuckDB workers would let concurrent scans
-        // fight over the memory ceiling configured below.
-        if !(1..=32).contains(&app.database.reader_pool_size) {
-            return Err(ConfigError::Message(
-                "database.reader_pool_size must be between 1 and 32".to_string(),
-            ));
-        }
-        if !(1..=8).contains(&app.log.analytics_workers) {
-            return Err(ConfigError::Message(
-                "log.analytics_workers must be between 1 and 8".to_string(),
-            ));
-        }
-        // Half a credential pair would ship logs with no auth header at all,
-        // which is worse than refusing to start: treat it like the wildcard
-        // CORS rule above rather than downgrading silently.
-        if app.log.loki.basic_auth_user.is_some() != app.log.loki.basic_auth_password.is_some() {
-            return Err(ConfigError::Message(
-                "log.loki.basic_auth_user and log.loki.basic_auth_password must be \
-                 set together (or neither)"
-                    .to_string(),
-            ));
-        }
-
-        if app.log.duckdb_memory_limit_mb == 0 {
-            return Err(ConfigError::Message(
-                "log.duckdb_memory_limit_mb must be >= 1".to_string(),
-            ));
-        }
-        require_positive_secs(app.log.duckdb_threads, "log.duckdb_threads")?;
-
-        if app.log.retention_days > MAX_RETENTION_DAYS {
-            return Err(ConfigError::Message(format!(
-                "log.retention_days must be <= {MAX_RETENTION_DAYS}"
-            )));
-        }
-
-        // A zero timeout makes every analytics query fail on arrival.
-        if app.log.analytics_timeout_secs == 0 {
-            return Err(ConfigError::Message(
-                "log.analytics_timeout_secs must be >= 1".to_string(),
-            ));
-        }
-
-        // Mirroring arbitrary origins while allowing credentials lets any site
-        // read authenticated responses, so refuse to start instead of silently
-        // downgrading to a permissive CORS policy.
-        if app.security.cors_allow_credentials
-            && app.security.cors_allowed_origins.iter().any(|o| o == "*")
-        {
-            return Err(ConfigError::Message(
-                "security.cors_allowed_origins = [\"*\"] cannot be combined with \
-                 security.cors_allow_credentials = true: it reflects any Origin \
-                 while allowing credentials. List explicit origins instead."
-                    .to_string(),
-            ));
-        }
-
+        app.validate()?;
         Ok(app)
+    }
+
+    /// Reject values the process cannot run with.
+    ///
+    /// Every bound is an entry in [`RANGES`] and every remaining rule an entry
+    /// in [`CROSS_FIELD_CHECKS`], so the full set reads as two flat lists and
+    /// adding a setting means adding one line rather than slotting another
+    /// `if` into a chain where an earlier arm can short-circuit it.
+    fn validate(&self) -> Result<(), ConfigError> {
+        for &(key, read, min, max) in RANGES {
+            let value = read(self);
+            if value < min || value > max {
+                return Err(ConfigError::Message(bounds_message(key, min, max)));
+            }
+        }
+        for check in CROSS_FIELD_CHECKS {
+            check(self).map_err(ConfigError::Message)?;
+        }
+        Ok(())
     }
 }
 
@@ -533,6 +650,16 @@ cors_allowed_origins = ["https://app.example.com"]
     }
 
     #[test]
+    fn non_ip_host_is_rejected() {
+        let (_dir, path) = write_toml("[server]\nhost = \"localhost\"\n");
+        let err = ConfigApp::new(Some(&path)).unwrap_err();
+        assert!(
+            err.to_string().contains("server.host"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn retention_every_zero_rejected() {
         let (_dir, path) = write_toml(
             r#"
@@ -575,6 +702,21 @@ analytics_timeout_secs = 0
     }
 
     #[test]
+    fn proxy_log_timeout_zero_rejected() {
+        let (_dir, path) = write_toml(
+            r#"
+[log]
+proxy_log_timeout_secs = 0
+"#,
+        );
+        let err = ConfigApp::new(Some(&path)).unwrap_err();
+        assert!(
+            err.to_string().contains("proxy_log_timeout_secs"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn prompt_token_divisor_out_of_range_rejected() {
         for bad in [0, 6] {
             let (_dir, path) = write_toml(&format!(
@@ -598,8 +740,11 @@ prompt_token_divisor = {bad}
         // request on arrival, and channel_cap 0 drops every log event.
         for (section, key) in [
             ("server", "cache_cleanup_interval_secs"),
+            ("server", "graceful_timeout_secs"),
+            ("server", "cache_max_entries"),
             ("log", "flush_interval_secs"),
             ("log", "channel_cap"),
+            ("log", "flush_batch"),
             ("proxy", "timeout_secs"),
             ("proxy", "sse_idle_timeout_secs"),
             ("proxy", "connect_timeout_secs"),
@@ -608,6 +753,46 @@ prompt_token_divisor = {bad}
             let err = ConfigApp::new(Some(&path)).unwrap_err();
             assert!(err.to_string().contains(key), "unexpected error: {err}");
         }
+    }
+
+    #[test]
+    fn log_buffer_sizes_are_bounded() {
+        // The worker allocates both up front, so an unbounded value is an
+        // unbounded startup allocation rather than a slow config.
+        for (key, value) in [
+            ("channel_cap", MAX_CHANNEL_CAP + 1),
+            ("flush_batch", MAX_FLUSH_BATCH + 1),
+        ] {
+            let (_dir, path) = write_toml(&format!("[log]\n{key} = {value}\n"));
+            let err = ConfigApp::new(Some(&path)).unwrap_err();
+            assert!(err.to_string().contains(key), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn range_table_has_no_duplicate_entries() {
+        // The bounds are data now, so a copy-pasted row is the realistic
+        // failure mode: it would silently override the entry above it.
+        let mut seen = std::collections::HashSet::new();
+        for &(key, _, min, max) in RANGES {
+            assert!(seen.insert(key), "duplicate range entry for {key}");
+            assert!(min <= max, "{key} has min {min} above max {max}");
+        }
+    }
+
+    #[test]
+    fn invalid_cors_origin_rejected() {
+        let (_dir, path) = write_toml(
+            r#"
+[security]
+cors_allowed_origins = ["app.example.com"]
+"#,
+        );
+        let err = ConfigApp::new(Some(&path)).unwrap_err();
+        assert!(
+            err.to_string().contains("cors_allowed_origins"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

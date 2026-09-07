@@ -12,6 +12,7 @@ pub enum AppInitError {
     Database(Box<dyn std::error::Error + Send + Sync>),
     HttpClient(reqwest::Error),
     LogManager(duckdb::Error),
+    Dlp(aho_corasick::BuildError),
 }
 
 impl std::fmt::Display for AppInitError {
@@ -20,6 +21,7 @@ impl std::fmt::Display for AppInitError {
             AppInitError::Database(e) => write!(f, "failed to open database: {}", e),
             AppInitError::HttpClient(e) => write!(f, "failed to build HTTP client: {}", e),
             AppInitError::LogManager(e) => write!(f, "failed to initialize log database: {}", e),
+            AppInitError::Dlp(e) => write!(f, "failed to build the DLP scanner: {}", e),
         }
     }
 }
@@ -36,7 +38,7 @@ impl std::fmt::Display for BlockingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BlockingError::Join(e) => write!(f, "blocking task failed: {}", e),
-            BlockingError::Timeout => write!(f, "blocking task timed out after 30s"),
+            BlockingError::Timeout => write!(f, "blocking task timed out"),
         }
     }
 }
@@ -48,8 +50,10 @@ pub struct AitError {
     pub message: String,
     pub code: u16,
     pub r#type: String,
-    /// Internal detail (e.g. upstream error body) recorded in logs only;
-    /// never serialized to clients.
+    /// Reason recorded in the request log when a request fails. Never
+    /// serialized to clients, but the log table is readable from the console,
+    /// so it has to stay brief: upstream bodies and transport errors belong at
+    /// trace level, not here.
     #[serde(skip_serializing)]
     pub detail: Option<String>,
     /// Correlation id of the failed request, stamped in by `into_response`.
@@ -126,13 +130,18 @@ impl AitError {
                 detail: None,
                 request_id: None,
             },
-            DbError::Storage(msg) => Self {
-                message: msg,
-                code: 500,
-                r#type: "internal_error".to_string(),
-                detail: None,
-                request_id: None,
-            },
+            // The raw SQLite text names tables, columns and constraints, so
+            // it goes to the log only: `message` is serialized to the client.
+            DbError::Storage(msg) => {
+                tracing::error!("Database error: {}", msg);
+                Self {
+                    message: "Internal server error".to_string(),
+                    code: 500,
+                    r#type: "internal_error".to_string(),
+                    detail: None,
+                    request_id: None,
+                }
+            }
         }
     }
 
@@ -199,6 +208,19 @@ pub fn unauthorized(msg: impl Into<String>) -> (StatusCode, Json<AitError>) {
 
 pub fn db_error() -> (StatusCode, Json<AitError>) {
     internal_error("Database error")
+}
+
+/// The server is saturated rather than broken: the caller can retry the same
+/// request unchanged, unlike the 500s above.
+pub fn service_unavailable(msg: impl Into<String>) -> (StatusCode, Json<AitError>) {
+    AitError {
+        message: msg.into(),
+        code: 503,
+        r#type: "service_unavailable".to_string(),
+        detail: None,
+        request_id: None,
+    }
+    .into_response()
 }
 
 #[cfg(test)]
@@ -302,6 +324,16 @@ mod tests {
             assert_eq!(err.r#type, ty);
             assert_eq!(err.status_code().as_u16(), code);
         }
+    }
+
+    #[test]
+    fn storage_error_is_not_echoed_to_the_client() {
+        // The raw SQLite text names tables and constraints; it must reach the
+        // log only, because `message` is what gets serialized.
+        let err = AitError::from_db_error(DbError::Storage("no such column: secret".into()));
+        assert_eq!(err.message, "Internal server error");
+        let json = serde_json::to_value(&err).unwrap();
+        assert!(!json.to_string().contains("secret"));
     }
 
     #[test]

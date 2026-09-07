@@ -203,6 +203,10 @@ fn loki_worker(
     }
 }
 
+/// Push one batch. The buffer is drained before the request so a failed push
+/// drops the batch rather than growing without bound between retries: Loki is
+/// a mirror of the DuckDB copy, and a batch held for retry would outlive the
+/// events it describes by the time it went through.
 fn flush_loki(state: &WorkerState, buffer: &mut Vec<LogEvent>, consecutive_failures: &mut u64) {
     let payload = build_push_payload(buffer, &state.static_labels);
     buffer.clear();
@@ -289,7 +293,9 @@ fn event_to_labels(
     labels
 }
 
-/// Serialize an event as a JSON log line.
+/// Serialize an event as a JSON log line. An event that cannot be serialized
+/// becomes an empty line rather than an error, so one unserializable field
+/// never costs the whole batch - it shows up blank on the Loki side.
 fn event_to_line(event: &LogEvent) -> String {
     match event {
         LogEvent::Access(e) => serde_json::to_string(e).unwrap_or_default(),

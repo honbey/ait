@@ -7,7 +7,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{
-    Database, DbError, Model, ModelUpdate, Provider, ProviderType, row_to_model, to_storage, ts,
+    Database, DbError, Model, ModelUpdate, Provider, ProviderType, optional_row, required_row,
+    row_to_model, to_storage, ts,
 };
 
 impl Database {
@@ -71,26 +72,32 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(to_storage)?;
 
-        let mut model = {
-            let result = tx.query_row(
+        let mut model = required_row(
+            tx.query_row(
                 "SELECT id, name, provider_id, upstream_model, enabled, created_at, updated_at
                  FROM models WHERE name = ?1",
                 params![updates.name],
                 row_to_model,
-            );
-            match result {
-                Ok(m) => m,
-                Err(rusqlite::Error::QueryReturnedNoRows) => {
-                    return Err(DbError::NotFound(format!(
-                        "Model '{}' not found",
-                        updates.name
-                    )));
-                }
-                Err(e) => return Err(DbError::Storage(e.to_string())),
-            }
-        };
+            ),
+            format!("Model '{}' not found", updates.name),
+        )?;
 
         if let Some(provider_id) = &updates.provider_id {
+            // Without this the UPDATE trips the foreign key and surfaces as a
+            // storage error, naming neither the model nor what was missing.
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM providers WHERE id = ?1)",
+                    params![provider_id],
+                    |row| row.get(0),
+                )
+                .map_err(to_storage)?;
+            if !exists {
+                return Err(DbError::NotFound(format!(
+                    "Provider '{}' not found",
+                    provider_id
+                )));
+            }
             model.provider_id = provider_id.clone();
         }
         if let Some(upstream_model) = &updates.upstream_model {
@@ -128,17 +135,12 @@ impl Database {
 
     pub fn get_model(&self, name: &str) -> Result<Option<Model>, DbError> {
         let conn = self.lock_reader();
-        let result = conn.query_row(
+        optional_row(conn.query_row(
             "SELECT id, name, provider_id, upstream_model, enabled, created_at, updated_at
              FROM models WHERE name = ?1",
             params![name],
             row_to_model,
-        );
-        match result {
-            Ok(m) => Ok(Some(m)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(DbError::Storage(e.to_string())),
-        }
+        ))
     }
 
     pub fn count_models(&self) -> Result<usize, DbError> {
@@ -172,40 +174,39 @@ impl Database {
 
     pub fn resolve_model(&self, model_name: &str) -> Result<Option<(Model, Provider)>, DbError> {
         let conn = self.lock_reader();
-        let result = conn.query_row(
-            "SELECT m.id, m.name, m.provider_id, m.upstream_model, m.enabled, m.created_at, m.updated_at,
+        // `prepare_cached`: this runs on every cache miss in the proxy path,
+        // and the statement is identical each time - only the bound name
+        // changes. The SQL text is the cache key, so it has to stay a literal.
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT m.id, m.name, m.provider_id, m.upstream_model, m.enabled, m.created_at, m.updated_at,
                     p.id, p.name, p.type, p.base_url, p.api_key, p.enabled, p.created_at, p.updated_at
              FROM models m
              JOIN providers p ON p.id = m.provider_id
              WHERE m.name = ?1 AND m.enabled = 1 AND p.enabled = 1",
-            params![model_name],
-            |row| {
-                let model = Model {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    provider_id: row.get(2)?,
-                    upstream_model: row.get(3)?,
-                    enabled: row.get::<_, i32>(4)? != 0,
-                    created_at: ts(row.get::<_, i64>(5)?),
-                    updated_at: ts(row.get::<_, i64>(6)?),
-                };
-                let provider = Provider {
-                    id: row.get(7)?,
-                    name: row.get(8)?,
-                    provider_type: ProviderType::from_db(&row.get::<_, String>(9)?),
-                    base_url: row.get(10)?,
-                    api_key: row.get(11)?,
-                    enabled: row.get::<_, i32>(12)? != 0,
-                    created_at: ts(row.get::<_, i64>(13)?),
-                    updated_at: ts(row.get::<_, i64>(14)?),
-                };
-                Ok((model, provider))
-            },
-        );
-        match result {
-            Ok((m, p)) => Ok(Some((m, p))),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(DbError::Storage(e.to_string())),
-        }
+            )
+            .map_err(to_storage)?;
+        optional_row(stmt.query_row(params![model_name], |row| {
+            let model = Model {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                provider_id: row.get(2)?,
+                upstream_model: row.get(3)?,
+                enabled: row.get::<_, i32>(4)? != 0,
+                created_at: ts(row.get::<_, i64>(5)?),
+                updated_at: ts(row.get::<_, i64>(6)?),
+            };
+            let provider = Provider {
+                id: row.get(7)?,
+                name: row.get(8)?,
+                provider_type: ProviderType::from_db(&row.get::<_, String>(9)?),
+                base_url: row.get(10)?,
+                api_key: row.get(11)?,
+                enabled: row.get::<_, i32>(12)? != 0,
+                created_at: ts(row.get::<_, i64>(13)?),
+                updated_at: ts(row.get::<_, i64>(14)?),
+            };
+            Ok((model, provider))
+        }))
     }
 }

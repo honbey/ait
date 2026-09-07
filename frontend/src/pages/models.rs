@@ -26,7 +26,6 @@ use crate::{t, tr, trs, ts};
 struct ModelsStore {
     #[store(key: String = |m: &Model| m.name.clone())]
     items: Vec<Model>,
-    error: Option<String>,
 }
 
 type ModelModal = EntityModal<Model>;
@@ -62,13 +61,10 @@ pub fn ModelsPage() -> impl IntoView {
 
     let models_rsc = LocalResource::new(|| async move { api::fetch_models().await });
 
-    let _sync_store = Effect::new(move |_| match models_rsc.get() {
-        Some(Ok(items)) => {
+    let _sync_store = Effect::new(move |_| {
+        if let Some(Ok(items)) = models_rsc.get() {
             state.items().patch(items);
-            state.error().set(None);
         }
-        Some(Err(ref e)) => state.error().set(Some(e.to_string())),
-        None => {}
     });
 
     let on_close = move || modal.set(ModelModal::Closed);
@@ -79,8 +75,12 @@ pub fn ModelsPage() -> impl IntoView {
         rounded-lg bg-white dark:bg-ink-800 text-gray-900 dark:text-ink-100 \
         focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none";
 
+    // The heading row carries `mb-6` because the heading cannot: it sits in a
+    // flex row with the provider filter and its margin is zeroed so the two
+    // align. Without it the table butts up against the heading, unlike the
+    // pages whose heading sits at the root and keeps CLASS_PAGE_TITLE's margin.
     view! {
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between mb-6">
             <h1 class=CLASS_PAGE_TITLE style="margin-bottom: 0">
                 {tr!(ListTitle, &[("entity", &t!(Models)())])}
             </h1>
@@ -266,6 +266,10 @@ pub fn ModelsPage() -> impl IntoView {
                     state.items().write().retain(|m| m.name != model_name);
                     on_close();
                 };
+                // Built inside a render closure, so this is not disposed with
+                // the modal: it accumulates in the page's arena until the page
+                // is left. At open/close frequency that is negligible; it needs
+                // a component of its own if this ever renders per row.
                 view! {
                     <DeleteConfirmModal
                         entity_name=Box::new(t!(Models))

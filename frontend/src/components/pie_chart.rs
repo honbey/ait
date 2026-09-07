@@ -76,11 +76,14 @@ pub fn PieChart(id: &'static str, data: Signal<Vec<PieData>>) -> impl IntoView {
     let dark = use_context::<Memo<bool>>();
 
     Effect::new(move || {
+        // Same ordering as `LineChart`: the chart is read before the option is
+        // built, so an unready chart costs nothing.
+        let Some(c) = chart.get() else {
+            return;
+        };
         let dark = dark.map(|d| d.get()).unwrap_or(false);
         let option = build_pie_option(&data.get(), dark);
-        if let Some(c) = chart.get() {
-            c.set_option(&option);
-        }
+        c.set_option(&option);
     });
 
     view! { <div id=id node_ref=node class="h-64 w-full"></div> }

@@ -1,10 +1,10 @@
 use duckdb::Connection;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use super::models::{
     BucketEntry, ModelDistEntry, OverviewMetrics, ProxyLogQueryParams, ProxyLogQueryResult,
@@ -23,8 +23,12 @@ use queries::{
 /// so the frontend can distinguish "no data" from "query failed".
 #[derive(Debug, Clone, Copy)]
 pub enum AnalyticsError {
-    /// The query exceeded `analytics_timeout_secs`.
+    /// The query outlived its deadline: `analytics_timeout_secs`, or
+    /// `proxy_log_timeout_secs` for the log list.
     Timeout,
+    /// The queue is at its depth limit, so the request was refused rather
+    /// than queued behind scans that would outlive its caller.
+    Busy,
     /// The worker is gone (channel closed) or the waiter was dropped.
     Unavailable,
     /// DuckDB rejected the query. The detail is logged by the worker and is
@@ -37,6 +41,7 @@ impl std::fmt::Display for AnalyticsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AnalyticsError::Timeout => write!(f, "analytics query timed out"),
+            AnalyticsError::Busy => write!(f, "analytics service busy"),
             AnalyticsError::Unavailable => write!(f, "analytics service unavailable"),
             AnalyticsError::Failed => write!(f, "analytics query failed"),
         }
@@ -47,12 +52,27 @@ impl std::error::Error for AnalyticsError {}
 
 impl AnalyticsError {
     pub fn into_response(self) -> (axum::http::StatusCode, axum::Json<crate::error::AitError>) {
+        // A full queue is 429, not 503: the service is healthy, it has no room
+        // for another scan right now, and the caller is expected to retry.
+        // `Retry-After` belongs on it, but this returns a tuple so the
+        // handlers can keep one error type; adding the header means widening
+        // every analytics handler's return type.
+        let (status, kind) = match self {
+            AnalyticsError::Busy => (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+            ),
+            _ => (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+            ),
+        };
         (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            status,
             axum::Json(crate::error::AitError {
                 message: self.to_string(),
-                code: 503,
-                r#type: "service_unavailable".to_string(),
+                code: status.as_u16(),
+                r#type: kind.to_string(),
                 detail: None,
                 request_id: None,
             }),
@@ -69,11 +89,26 @@ const MAX_ANALYTICS_WORKERS: usize = 8;
 /// whose SQL text varies with the active filters.
 const STATEMENT_CACHE_CAPACITY: usize = 32;
 
+/// Depth of the request queue shared by all analytics workers.
+///
+/// The queue used to be unbounded: a burst larger than the workers could drain
+/// grew into a backlog of queries whose callers had already timed out, each
+/// one still pinned in memory and still costing a full scan. Past this depth a
+/// request is refused instead of queued - failing fast beats holding work
+/// nobody will read.
+const QUEUE_CAPACITY: usize = 64;
+
 #[derive(Clone)]
 pub struct Analytics {
-    tx: mpsc::Sender<AnalyticsRequest>,
+    tx: mpsc::SyncSender<QueuedRequest>,
+    /// Worker side of the same queue, kept so `shutdown` can drop what is
+    /// still pending instead of blocking to hand a Shutdown over.
+    rx: Arc<Mutex<mpsc::Receiver<QueuedRequest>>>,
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     timeout: Duration,
+    /// Longer leash for the proxy-log list: it counts and sorts over the
+    /// filtered table rather than reading a handful of aggregates.
+    proxy_log_timeout: Duration,
 }
 
 /// What a worker sends back: the query result, or the reason there is none.
@@ -113,21 +148,52 @@ enum AnalyticsRequest {
     Shutdown,
 }
 
+/// A request plus the instant its caller stops waiting for the answer.
+///
+/// `timeout` on the caller side only abandons the wait; the request stays in
+/// the queue either way. Carrying the deadline lets the worker skip work whose
+/// result has no reader left, which is what keeps a backlog from turning into
+/// a pile of scans that run to completion for nobody.
+struct QueuedRequest {
+    /// `None` for `Shutdown`, which must be observed however late it lands.
+    deadline: Option<Instant>,
+    kind: AnalyticsRequest,
+}
+
+/// What to tell a caller whose request never reached the queue.
+///
+/// A full queue is refused work and worth retrying; a closed one means the
+/// service is going away, so retrying is pointless.
+fn queue_send_error(error: mpsc::TrySendError<QueuedRequest>) -> AnalyticsError {
+    match error {
+        mpsc::TrySendError::Full(_) => {
+            // A load signal, not a fault. The dashboard polls several of
+            // these at once and retries on 429, so warning per refusal turns
+            // one busy stretch into a wall of identical lines.
+            debug!("[analytics] queue full, request refused");
+            AnalyticsError::Busy
+        }
+        mpsc::TrySendError::Disconnected(_) => {
+            warn!("[analytics] queue closed, request dropped");
+            AnalyticsError::Unavailable
+        }
+    }
+}
+
 macro_rules! analytics_method {
     ($name:ident, $variant:ident, $ret:ty) => {
         pub async fn $name(&self, start_ts: i64, end_ts: i64) -> Result<$ret, AnalyticsError> {
             let (resp, rx) = oneshot::channel();
-            if self
-                .tx
-                .send(AnalyticsRequest::$variant {
+            let deadline = Instant::now() + self.timeout;
+            if let Err(e) = self.tx.try_send(QueuedRequest {
+                deadline: Some(deadline),
+                kind: AnalyticsRequest::$variant {
                     start_ts,
                     end_ts,
                     resp,
-                })
-                .is_err()
-            {
-                error!("[analytics] {} channel send failed", stringify!($name));
-                return Err(AnalyticsError::Unavailable);
+                },
+            }) {
+                return Err(queue_send_error(e));
             }
             match timeout(self.timeout, rx).await {
                 Ok(Ok(result)) => result,
@@ -163,12 +229,20 @@ fn run_guarded<T>(label: &str, query: impl FnOnce() -> T) -> Option<T> {
 /// Run a query under the worker's deadline, if the watchdog is armed.
 fn run_query<T>(
     watchdog: &Option<QueryWatchdog>,
+    deadline: Option<Instant>,
     resp: oneshot::Sender<WorkerResult<T>>,
     label: &str,
     query: impl FnOnce() -> Result<T, duckdb::Error>,
 ) {
     match watchdog {
-        Some(watchdog) => watchdog.run(|| send_result(resp, label, query)),
+        // Hand the watchdog whatever the caller has left, when that is the
+        // tighter of the two deadlines. A request can pass the queue check
+        // and still outlive its caller while running; the scan would then
+        // finish for nobody and hold the worker for the full query timeout.
+        Some(watchdog) => {
+            let remaining = deadline.map(|due| due.saturating_duration_since(Instant::now()));
+            watchdog.run_with(remaining, || send_result(resp, label, query))
+        }
         None => send_result(resp, label, query),
     }
 }
@@ -204,10 +278,35 @@ impl Analytics {
     pub fn new(
         conn: Connection,
         timeout_secs: u64,
+        proxy_log_timeout_secs: u64,
         workers: usize,
         query_timeout: Duration,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<AnalyticsRequest>();
+        Self::with_capacity(
+            conn,
+            timeout_secs,
+            proxy_log_timeout_secs,
+            workers,
+            query_timeout,
+            QUEUE_CAPACITY,
+        )
+    }
+
+    /// [`Self::new`] with the queue depth supplied.
+    ///
+    /// Only tests vary it. A capacity of 0 accepts a request solely when a
+    /// worker is already waiting for one, so once the workers are gone every
+    /// send is refused - which is the only way to reach the give-up path in
+    /// `send_shutdown`.
+    fn with_capacity(
+        conn: Connection,
+        timeout_secs: u64,
+        proxy_log_timeout_secs: u64,
+        workers: usize,
+        query_timeout: Duration,
+        capacity: usize,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<QueuedRequest>(capacity);
         let rx = Arc::new(Mutex::new(rx));
         let workers = workers.clamp(1, MAX_ANALYTICS_WORKERS);
 
@@ -239,8 +338,10 @@ impl Analytics {
 
         Self {
             tx,
+            rx,
             handles: Arc::new(Mutex::new(handles)),
             timeout: Duration::from_secs(timeout_secs),
+            proxy_log_timeout: Duration::from_secs(proxy_log_timeout_secs),
         }
     }
 }
@@ -256,7 +357,7 @@ impl Analytics {
 /// mutex serialises the hand-off rather than the queue doing it.
 fn worker_loop(
     conn: Connection,
-    rx: Arc<Mutex<mpsc::Receiver<AnalyticsRequest>>>,
+    rx: Arc<Mutex<mpsc::Receiver<QueuedRequest>>>,
     query_timeout: Duration,
 ) {
     // Bounds a single operation so this thread can always be joined. `conn`
@@ -271,41 +372,53 @@ fn worker_loop(
             let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
             guard.recv()
         };
-        let req = match req {
-            Ok(req) => req,
+        let queued = match req {
+            Ok(queued) => queued,
             Err(_) => break,
         };
-        match req {
+        // The caller's timeout only abandoned the wait - the request stayed
+        // queued. Running it now would spend a whole scan on a result with no
+        // reader left, which under load is what turns a queue into a backlog.
+        // `Shutdown` carries no deadline and is always observed.
+        if queued
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            debug!("[analytics] dropping a request whose caller timed out");
+            continue;
+        }
+        let deadline = queued.deadline;
+        match queued.kind {
             AnalyticsRequest::Requests {
                 start_ts,
                 end_ts,
                 resp,
-            } => run_query(&watchdog, resp, "requests", || {
+            } => run_query(&watchdog, deadline, resp, "requests", || {
                 requests_impl(&conn, start_ts, end_ts)
             }),
             AnalyticsRequest::Tokens {
                 start_ts,
                 end_ts,
                 resp,
-            } => run_query(&watchdog, resp, "tokens", || {
+            } => run_query(&watchdog, deadline, resp, "tokens", || {
                 tokens_impl(&conn, start_ts, end_ts)
             }),
             AnalyticsRequest::ModelDist {
                 start_ts,
                 end_ts,
                 resp,
-            } => run_query(&watchdog, resp, "model_dist", || {
+            } => run_query(&watchdog, deadline, resp, "model_dist", || {
                 model_dist_impl(&conn, start_ts, end_ts)
             }),
             AnalyticsRequest::TokenDist {
                 start_ts,
                 end_ts,
                 resp,
-            } => run_query(&watchdog, resp, "token_dist", || {
+            } => run_query(&watchdog, deadline, resp, "token_dist", || {
                 token_dist_impl(&conn, start_ts, end_ts)
             }),
             AnalyticsRequest::QueryProxyLogs { params, resp } => {
-                run_query(&watchdog, resp, "query_proxy_logs", || {
+                run_query(&watchdog, deadline, resp, "query_proxy_logs", || {
                     query_proxy_logs_impl(&conn, *params)
                 })
             }
@@ -313,7 +426,7 @@ fn worker_loop(
                 start_ts,
                 end_ts,
                 resp,
-            } => run_query(&watchdog, resp, "overview", || {
+            } => run_query(&watchdog, deadline, resp, "overview", || {
                 overview_impl(&conn, start_ts, end_ts)
             }),
             AnalyticsRequest::Shutdown => {
@@ -349,17 +462,16 @@ impl Analytics {
         end_ts: i64,
     ) -> Result<OverviewMetrics, AnalyticsError> {
         let (resp, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(AnalyticsRequest::Overview {
+        let deadline = Instant::now() + self.timeout;
+        if let Err(e) = self.tx.try_send(QueuedRequest {
+            deadline: Some(deadline),
+            kind: AnalyticsRequest::Overview {
                 start_ts,
                 end_ts,
                 resp,
-            })
-            .is_err()
-        {
-            error!("[analytics] overview channel send failed");
-            return Err(AnalyticsError::Unavailable);
+            },
+        }) {
+            return Err(queue_send_error(e));
         }
         match timeout(self.timeout, rx).await {
             Ok(Ok(result)) => result,
@@ -379,18 +491,17 @@ impl Analytics {
         params: ProxyLogQueryParams,
     ) -> Result<ProxyLogQueryResult, AnalyticsError> {
         let (resp, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(AnalyticsRequest::QueryProxyLogs {
+        let deadline = Instant::now() + self.proxy_log_timeout;
+        if let Err(e) = self.tx.try_send(QueuedRequest {
+            deadline: Some(deadline),
+            kind: AnalyticsRequest::QueryProxyLogs {
                 params: Box::new(params),
                 resp,
-            })
-            .is_err()
-        {
-            error!("[analytics] query_proxy_logs channel send failed");
-            return Err(AnalyticsError::Unavailable);
+            },
+        }) {
+            return Err(queue_send_error(e));
         }
-        match timeout(self.timeout, rx).await {
+        match timeout(self.proxy_log_timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
                 warn!("[analytics] query_proxy_logs oneshot cancelled");
@@ -406,13 +517,82 @@ impl Analytics {
     pub fn shutdown(&self) {
         // One Shutdown per worker: each worker drains queued requests until it
         // consumes one, so every thread exits exactly once.
-        let worker_count = self.handles.lock().map(|h| h.len()).unwrap_or(0);
+        //
+        // A poisoned lock is recovered rather than skipped: counting zero
+        // workers would send no Shutdown at all, and the joins below would
+        // then leave every worker running.
+        //
+        // Not atomic with the drain below: a concurrent caller could empty
+        // `handles` in between, leaving signals queued for handles this call
+        // no longer owns. There is a single caller, so it is documented
+        // rather than paid for with a lock held across the sends.
+        let worker_count = self.handles.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        // One budget for the whole teardown, not one per worker: this runs on
+        // the forced-exit path immediately before `std::process::exit`, so
+        // what matters is the total. It is split rather than shared - a queue
+        // that stays full would otherwise spend all of it on sending, and
+        // every worker would be detached before reaching its CHECKPOINT.
+        let start = Instant::now();
+        let total = Duration::from_secs(5);
+        let send_deadline = start + total / 2;
         for _ in 0..worker_count {
-            let _ = self.tx.send(AnalyticsRequest::Shutdown);
+            self.send_shutdown(send_deadline);
         }
-        if let Ok(mut guard) = self.handles.lock() {
-            for handle in guard.drain(..) {
+
+        let join_deadline = start + total;
+        let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in guard.drain(..) {
+            // Which worker consumes a Shutdown is decided by the queue, not
+            // by this list's order, so a count of delivered signals cannot be
+            // mapped back onto a handle - and `join` has no timeout of its
+            // own. Ask the handle instead, and leave the rest to the exiting
+            // process.
+            while !handle.is_finished() && Instant::now() < join_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
                 let _ = handle.join();
+            }
+        }
+    }
+
+    /// Hand one worker a Shutdown, giving up rather than waiting forever.
+    ///
+    /// `Analytics` owns the receiving end, so the channel can never disconnect
+    /// from that side - the `Disconnected` arm below is unreachable in
+    /// practice and kept only so the match stays exhaustive. A blocking `send`
+    /// would wait forever should the workers be gone with the queue full, so
+    /// the attempt is bounded by `deadline` and simply given up on.
+    fn send_shutdown(&self, deadline: Instant) {
+        loop {
+            match self.tx.try_send(QueuedRequest {
+                deadline: None,
+                kind: AnalyticsRequest::Shutdown,
+            }) {
+                Ok(()) => return,
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
+                Err(mpsc::TrySendError::Full(_)) if Instant::now() < deadline => {
+                    // Shed the backlog and look again: it is requests that
+                    // fill the queue, and dropping them frees a slot. Their
+                    // callers have either timed out already or get
+                    // `Unavailable` when the response sender goes with them.
+                    //
+                    // `try_lock`, not `lock`: a worker parked in `recv` holds
+                    // this lock, and blocking on it deadlocks, because the
+                    // Shutdown that would wake that worker is what we are
+                    // here to send. Failing to lock means it parked on an
+                    // empty queue, so a slot may already be free - retry
+                    // rather than assume either way.
+                    if let Ok(guard) = self.rx.try_lock() {
+                        while guard.try_recv().is_ok() {}
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(mpsc::TrySendError::Full(_)) => {
+                    warn!("[analytics] shutdown not delivered; a worker is left running");
+                    return;
+                }
             }
         }
     }
@@ -431,8 +611,86 @@ mod tests {
         let path = dir.path().join("analytics.duckdb");
         let conn = Connection::open(&path).unwrap();
         create_schema(&conn).unwrap();
-        let analytics = Analytics::new(conn.try_clone().unwrap(), 5, 2, Duration::ZERO);
+        let analytics = Analytics::new(conn.try_clone().unwrap(), 5, 5, 2, Duration::ZERO);
         (dir, conn, analytics)
+    }
+
+    #[test]
+    fn worker_loop_drops_a_request_whose_caller_already_gave_up() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("w.duckdb")).unwrap();
+        create_schema(&conn).unwrap();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let rx = Arc::new(Mutex::new(rx));
+
+        // Already expired when it is dequeued, then a Shutdown so the loop
+        // ends instead of parking on an empty channel.
+        let (resp, mut answer) = oneshot::channel();
+        tx.send(QueuedRequest {
+            deadline: Some(Instant::now() - Duration::from_secs(1)),
+            kind: AnalyticsRequest::Overview {
+                start_ts: 0,
+                end_ts: 0,
+                resp,
+            },
+        })
+        .unwrap();
+        tx.send(QueuedRequest {
+            deadline: None,
+            kind: AnalyticsRequest::Shutdown,
+        })
+        .unwrap();
+
+        worker_loop(conn, rx, Duration::ZERO);
+
+        // No result was ever sent and the sender left with the request: had it
+        // been run, the worker would have answered.
+        assert!(
+            answer.try_recv().is_err(),
+            "an expired request must be dropped rather than answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_reported_as_busy_and_429() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("analytics.duckdb")).unwrap();
+        create_schema(&conn).unwrap();
+        // Capacity 0 hands a request over only if a worker is already waiting
+        // for one, so with the workers retired every hand-off is refused -
+        // which is what a caller has to be able to tell from a dead service.
+        let analytics = Analytics::with_capacity(conn, 5, 5, 1, Duration::ZERO, 0);
+        analytics.shutdown();
+
+        let error = analytics.requests(0, 0).await.unwrap_err();
+        assert!(
+            matches!(error, AnalyticsError::Busy),
+            "a full queue must report Busy, got {error:?}"
+        );
+
+        let (status, body) = error.into_response();
+        assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body.0.code, 429);
+    }
+
+    #[test]
+    fn send_shutdown_gives_up_rather_than_blocking_for_ever() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("analytics.duckdb")).unwrap();
+        create_schema(&conn).unwrap();
+        // Capacity 0 hands a request over only if a worker is already waiting
+        // for one, so with the workers retired every send is refused - the
+        // case a blocking send would never come back from.
+        let analytics = Analytics::with_capacity(conn, 5, 5, 1, Duration::ZERO, 0);
+        analytics.shutdown();
+
+        let start = Instant::now();
+        analytics.send_shutdown(Instant::now() + Duration::from_millis(200));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "send_shutdown must give up instead of blocking on a full queue: {elapsed:?}"
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

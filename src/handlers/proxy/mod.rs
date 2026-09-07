@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::{
@@ -11,7 +12,7 @@ use axum::{
 use chrono::Utc;
 use tracing::{debug, trace};
 
-use crate::app::AppState;
+use crate::app::{AppState, acquire_gate};
 use crate::db::{ApiKeyContext, ProxyEvent, RequestId};
 use crate::error::{AitError, internal_error};
 use crate::ssrf;
@@ -26,102 +27,62 @@ use exec::{proxy_non_streamed, proxy_streamed};
 use guard::{ProxyLogGuard, UsageTokens};
 use resolve::{cached_upstream, resolve_model_and_provider};
 
-/// Parse a request body and release the raw bytes immediately.
+/// Parse a request body, capturing its length before the raw bytes go away.
 ///
-/// The `Bytes` holding the request is only needed while parsing, but a
-/// shadowed binding keeps it alive until the handler returns — that is the
-/// whole upstream round-trip, which for a stream can be minutes. Releasing it
-/// here keeps a copy of the body (up to `max_request_body_bytes`) out of
-/// memory for the duration, per in-flight request.
+/// The caller needs the length for the size cap and the prompt-token estimate,
+/// and the `Bytes` is consumed here — so this is the only place it can be
+/// read. Moving the `Bytes` in rather than borrowing it is what lets the
+/// buffer be released when this returns instead of when the handler does.
 fn parse_body(
     body: bytes::Bytes,
 ) -> Result<(serde_json::Value, usize), (StatusCode, Json<AitError>)> {
     let body_len = body.len();
     let parsed = serde_json::from_slice(&body)
         .map_err(|_| AitError::bad_request("invalid request body").into_response())?;
-    drop(body);
     Ok((parsed, body_len))
 }
 
-pub async fn chat_completions(
-    State(state): State<AppState>,
-    Extension(api_key): Extension<ApiKeyContext>,
-    Extension(client_ip): Extension<Option<IpAddr>>,
-    Extension(request_id): Extension<RequestId>,
-    body: bytes::Bytes,
-) -> Result<Response, (StatusCode, Json<AitError>)> {
-    let (body, body_len) = parse_body(body)?;
-    proxy_request(
-        state,
-        api_key,
-        client_ip,
-        request_id,
-        body,
-        body_len,
-        "/chat/completions",
-    )
-    .await
+/// Upper bound on a client-supplied model name, in bytes.
+///
+/// The name is used verbatim as a cache key, so an unbounded one lets a single
+/// request pin a multi-megabyte `String` in the model caches - the body cap is
+/// the only limit otherwise. Real names are created through the admin API,
+/// which caps them at 128 characters, so this only rejects abuse.
+///
+/// Counted in bytes rather than characters: the cap exists to bound an
+/// allocation, which is what `str::len` measures.
+const MAX_MODEL_NAME_BYTES: usize = 256;
+
+/// One OpenAI-compatible endpoint: identical to its siblings except for the
+/// path the request is forwarded to.
+macro_rules! proxy_endpoint {
+    ($name:ident, $upstream_path:literal) => {
+        pub async fn $name(
+            State(state): State<AppState>,
+            Extension(api_key): Extension<ApiKeyContext>,
+            Extension(client_ip): Extension<Option<IpAddr>>,
+            Extension(request_id): Extension<RequestId>,
+            body: bytes::Bytes,
+        ) -> Result<Response, (StatusCode, Json<AitError>)> {
+            let (body, body_len) = parse_body(body)?;
+            proxy_request(
+                state,
+                api_key,
+                client_ip,
+                request_id,
+                body,
+                body_len,
+                $upstream_path,
+            )
+            .await
+        }
+    };
 }
 
-pub async fn completions(
-    State(state): State<AppState>,
-    Extension(api_key): Extension<ApiKeyContext>,
-    Extension(client_ip): Extension<Option<IpAddr>>,
-    Extension(request_id): Extension<RequestId>,
-    body: bytes::Bytes,
-) -> Result<Response, (StatusCode, Json<AitError>)> {
-    let (body, body_len) = parse_body(body)?;
-    proxy_request(
-        state,
-        api_key,
-        client_ip,
-        request_id,
-        body,
-        body_len,
-        "/completions",
-    )
-    .await
-}
-
-pub async fn embeddings(
-    State(state): State<AppState>,
-    Extension(api_key): Extension<ApiKeyContext>,
-    Extension(client_ip): Extension<Option<IpAddr>>,
-    Extension(request_id): Extension<RequestId>,
-    body: bytes::Bytes,
-) -> Result<Response, (StatusCode, Json<AitError>)> {
-    let (body, body_len) = parse_body(body)?;
-    proxy_request(
-        state,
-        api_key,
-        client_ip,
-        request_id,
-        body,
-        body_len,
-        "/embeddings",
-    )
-    .await
-}
-
-pub async fn responses(
-    State(state): State<AppState>,
-    Extension(api_key): Extension<ApiKeyContext>,
-    Extension(client_ip): Extension<Option<IpAddr>>,
-    Extension(request_id): Extension<RequestId>,
-    body: bytes::Bytes,
-) -> Result<Response, (StatusCode, Json<AitError>)> {
-    let (body, body_len) = parse_body(body)?;
-    proxy_request(
-        state,
-        api_key,
-        client_ip,
-        request_id,
-        body,
-        body_len,
-        "/responses",
-    )
-    .await
-}
+proxy_endpoint!(chat_completions, "/chat/completions");
+proxy_endpoint!(completions, "/completions");
+proxy_endpoint!(embeddings, "/embeddings");
+proxy_endpoint!(responses, "/responses");
 
 pub async fn health(State(state): State<AppState>) -> AxumJson<serde_json::Value> {
     if state.config.server.health_detail {
@@ -131,8 +92,26 @@ pub async fn health(State(state): State<AppState>) -> AxumJson<serde_json::Value
         let mins = (total_secs % 3600) / 60;
         let secs = total_secs % 60;
 
+        // Deliberately not `db_call`: that takes the admin gate, whose five
+        // permits are what the console runs on. A probe every few seconds
+        // would hold all of them for the 30s `run_blocking` deadline whenever
+        // the database is merely slow, turning the console's own requests
+        // into 503s. A probe only needs a blocking thread, not a gate.
+        //
+        // Also only in the detailed form: it costs a query, and the terse one
+        // exists to be cheap.
+        let db = state.db.clone();
+        let db_ok = matches!(
+            crate::run_blocking(move || db.count_providers()).await,
+            Ok(Ok(_))
+        );
+
+        // Still 200 when the database is unreachable. It is a single instance
+        // over a local SQLite file, so an orchestrator that pulled it from
+        // rotation would take the service down rather than route around it,
+        // and a brief stall would cascade. Degradation here is for alerting.
         AxumJson(serde_json::json!({
-            "status": "ok",
+            "status": if db_ok { "ok" } else { "degraded" },
             "version": env!("CARGO_PKG_VERSION"),
             "uptime": format!("{}h{}m{}s", hours, mins, secs),
             "uptime_secs": total_secs,
@@ -149,7 +128,20 @@ pub async fn list_models_proxy(
     State(state): State<AppState>,
     Extension(_api_key): Extension<ApiKeyContext>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<AitError>)> {
+    // The list only changes when an admin edits a provider or a model, so the
+    // rendered payload is reused between those edits instead of re-reading
+    // SQLite on every poll.
+    if let Some(data) = state.cached_model_list() {
+        return Ok(Json(serde_json::json!({
+            "object": "list",
+            "data": data.as_ref(),
+        })));
+    }
+
     let db = state.db.clone();
+    // Same gate as the model-resolution path: this endpoint queries SQLite on
+    // every request, so it must not hand out one blocking thread per caller.
+    let permit = acquire_gate(&state.model_list_permits).await?;
     let (models, providers) = crate::run_blocking(move || {
         let m = db.list_models()?;
         let p = db.list_providers()?;
@@ -158,32 +150,36 @@ pub async fn list_models_proxy(
     .await
     .map_err(internal_error)?
     .map_err(internal_error)?;
+    drop(permit);
 
     let provider_names: HashMap<&str, &str> = providers
         .iter()
         .map(|p| (p.id.as_str(), p.name.as_str()))
         .collect();
 
-    let data: Vec<serde_json::Value> = models
-        .into_iter()
-        .filter(|m| m.enabled)
-        .map(|m| {
-            let owned_by = provider_names
-                .get(m.provider_id.as_str())
-                .copied()
-                .unwrap_or("unknown");
-            serde_json::json!({
-                "id": m.name,
-                "object": "model",
-                "created": m.created_at.timestamp(),
-                "owned_by": owned_by,
+    let data: Arc<Vec<serde_json::Value>> = Arc::new(
+        models
+            .into_iter()
+            .filter(|m| m.enabled)
+            .map(|m| {
+                let owned_by = provider_names
+                    .get(m.provider_id.as_str())
+                    .copied()
+                    .unwrap_or("unknown");
+                serde_json::json!({
+                    "id": m.name,
+                    "object": "model",
+                    "created": m.created_at.timestamp(),
+                    "owned_by": owned_by,
+                })
             })
-        })
-        .collect();
+            .collect(),
+    );
+    state.cache_model_list(data.clone());
 
     Ok(Json(serde_json::json!({
         "object": "list",
-        "data": data,
+        "data": data.as_ref(),
     })))
 }
 
@@ -231,6 +227,7 @@ fn dlp_rejection(
         response_body_size: None,
         error_message: Some(reason),
         client_ip: client_ip.map(|ip| ip.to_string()),
+        upstream_request_id: None,
     });
     AitError::bad_request("request blocked by sensitive data rule").into_response()
 }
@@ -271,6 +268,15 @@ pub async fn proxy_request(
     let model_name = body.get("model").and_then(|m| m.as_str()).ok_or_else(|| {
         AitError::bad_request("Missing 'model' field in request body").into_response()
     })?;
+    // After the DLP scan on purpose: a body carrying a sensitive value is
+    // recorded by `dlp_rejection` even when the name is oversized, and moving
+    // this O(1) check ahead of the scan would let such a body skip that row.
+    if model_name.len() > MAX_MODEL_NAME_BYTES {
+        return Err(AitError::bad_request(format!(
+            "'model' must not exceed {MAX_MODEL_NAME_BYTES} bytes"
+        ))
+        .into_response());
+    }
 
     trace!(model_name, "proxy_request: start");
 
@@ -353,16 +359,29 @@ pub async fn proxy_request(
             pinned,
             request,
             upstream,
-            provider_name,
-            model_name,
-            api_key.clone(),
             start,
-            endpoint,
-            upstream_model,
-            provider_type,
-            client_ip_str,
-            prompt_tokens,
-            request_id,
+            ProxyEvent {
+                timestamp: Utc::now(),
+                request_id: request_id.0,
+                api_key_name: api_key.name.clone(),
+                model_name,
+                provider_name,
+                prompt_tokens,
+                completion_tokens: None,
+                total_tokens: None,
+                cached_tokens: None,
+                latency_ms: 0,
+                status: "200".to_string(),
+                endpoint,
+                is_streaming: true,
+                time_to_first_token_ms: None,
+                upstream_model,
+                provider_type,
+                response_body_size: None,
+                error_message: None,
+                client_ip: client_ip_str,
+                upstream_request_id: None,
+            },
         )
         .await
         .map(|r| r.into_response());
@@ -391,6 +410,7 @@ pub async fn proxy_request(
             response_body_size: None,
             error_message: None,
             client_ip: client_ip_str,
+            upstream_request_id: None,
         },
         start,
     );
@@ -414,7 +434,8 @@ pub async fn proxy_request(
     .await;
 
     match result {
-        Ok((resp, usage, ttfb, body_size)) => {
+        Ok((resp, usage, ttfb, body_size, upstream_id, status_code)) => {
+            guard.event.upstream_request_id = upstream_id;
             trace!(
                 model = model_name,
                 provider = provider_name,
@@ -424,7 +445,9 @@ pub async fn proxy_request(
             );
             guard.event.time_to_first_token_ms = Some(ttfb);
             guard.event.response_body_size = Some(body_size as i64);
-            guard.finalize(&usage, "200");
+            // The status the upstream answered with, so the log agrees with
+            // what the client was sent.
+            guard.finalize(&usage, &status_code.to_string());
             Ok(resp.into_response())
         }
         Err(e) => {
@@ -464,9 +487,10 @@ mod tests {
     use super::*;
     use crate::db::{ApiKeyContext, RequestId};
     use crate::test_utils::{
-        create_test_provider, create_test_state, create_test_state_dlp, mock_upstream_hanging,
-        mock_upstream_redirect, mock_upstream_server, mock_upstream_sse_server,
-        mock_upstream_sse_silent, seed_provider_and_model, send_request, test_router,
+        create_test_provider, create_test_state, create_test_state_dlp,
+        create_test_state_fast_logs, mock_upstream_hanging, mock_upstream_redirect,
+        mock_upstream_server, mock_upstream_sse_server, mock_upstream_sse_silent,
+        mock_upstream_truncated_body, seed_provider_and_model, send_request, test_router,
     };
     use axum::Extension;
     use axum::http::Method;
@@ -522,7 +546,9 @@ mod tests {
     async fn dlp_request_size_limit_blocks_oversized_body() {
         let (mut state, _dir) = create_test_state_dlp(&[]);
         // Use a small limit so the test does not allocate a multi-megabyte body.
-        state.config.proxy.max_request_body_bytes = 16;
+        Arc::make_mut(&mut state.config)
+            .proxy
+            .max_request_body_bytes = 16;
         let body = serde_json::json!({ "model": "x", "content": "x".repeat(17) });
         let result = chat_completions(
             State(state),
@@ -573,6 +599,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_non_streamed_propagates_the_upstream_status() {
+        // A 2xx that is not 200 used to come back as 200, so the client could
+        // not tell an accepted-but-not-completed call from a finished one.
+        let (state, _dir) = create_test_state();
+        let (base_url, _captured) = mock_upstream_server(
+            serde_json::json!({"id": "chatcmpl-1", "choices": []}),
+            axum::http::StatusCode::ACCEPTED,
+        );
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            &base_url,
+            "test-model",
+        );
+        let router = test_router(state);
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        )
+        .await;
+        assert_eq!(resp.status, axum::http::StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
     async fn proxy_model_not_found_returns_404() {
         let (state, _dir) = create_test_state();
         let raw_key = seed_provider_and_model(
@@ -616,7 +672,7 @@ mod tests {
             &base_url,
             "test-model",
         );
-        state.config.server.cache_max_entries = 4;
+        Arc::make_mut(&mut state.config).server.cache_max_entries = 4;
         let router = test_router(state.clone());
 
         for i in 0..4 {
@@ -743,6 +799,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_oversized_model_name_returns_400() {
+        // The name is used as a cache key, so it must be bounded before it
+        // reaches `resolve_model_and_provider`; the body cap alone would allow
+        // a multi-megabyte entry.
+        let (state, _dir) = create_test_state();
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+            "test-model",
+        );
+        let router = test_router(state);
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "x".repeat(MAX_MODEL_NAME_BYTES + 1),
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        )
+        .await;
+        assert_eq!(resp.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn proxy_model_name_at_the_byte_limit_is_not_rejected() {
+        // Exactly at the cap has to clear the length check: the result is the
+        // 404 for an unknown model, not the 400 an off-by-one would give.
+        let (state, _dir) = create_test_state();
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+            "test-model",
+        );
+        let router = test_router(state);
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "x".repeat(MAX_MODEL_NAME_BYTES),
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        )
+        .await;
+        assert_eq!(resp.status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn proxy_upstream_error_returns_upstream_status() {
         let (state, _dir) = create_test_state();
         let (base_url, _captured) = mock_upstream_server(
@@ -779,6 +888,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_error_body_stays_out_of_the_request_log() {
+        // The console reads `error_message` back, so it holds a fixed label
+        // instead of the upstream body; that text is at trace level only.
+        let (state, _dir) = create_test_state_fast_logs();
+        let (base_url, _captured) = mock_upstream_server(
+            serde_json::json!({"error": "rate limited at /srv/internal/path"}),
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+        );
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            &base_url,
+            "test-model",
+        );
+        let router = test_router(state.clone());
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        )
+        .await;
+        assert_eq!(resp.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+
+        let now = Utc::now().timestamp();
+        let params = || crate::db::models::ProxyLogQueryParams {
+            page: 1,
+            per_page: 1,
+            start_ts: Some(now - 60),
+            end_ts: Some(now + 60),
+            ..Default::default()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let logged = loop {
+            let page = state.log_manager.query_proxy_logs(params()).await.unwrap();
+            if !page.items.is_empty() {
+                break page;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no proxy log row was written"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let message = logged.items[0].error_message.as_deref().unwrap();
+        assert_eq!(message, "upstream returned 429");
+    }
+
+    #[tokio::test]
+    async fn upstream_request_id_is_recorded_from_the_response() {
+        let (state, _dir) = create_test_state_fast_logs();
+        let (base_url, _captured) = mock_upstream_server(
+            serde_json::json!({
+                "id": "chatcmpl-1",
+                "choices": [{"message": {"role": "assistant", "content": "hello"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }),
+            axum::http::StatusCode::OK,
+        );
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            &base_url,
+            "test-model",
+        );
+        let router = test_router(state.clone());
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        )
+        .await;
+        assert_eq!(resp.status, axum::http::StatusCode::OK);
+
+        let now = Utc::now().timestamp();
+        let params = || crate::db::models::ProxyLogQueryParams {
+            page: 1,
+            per_page: 1,
+            start_ts: Some(now - 60),
+            end_ts: Some(now + 60),
+            ..Default::default()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let logged = loop {
+            let page = state.log_manager.query_proxy_logs(params()).await.unwrap();
+            if !page.items.is_empty() {
+                break page;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no proxy log row was written"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            logged.items[0].upstream_request_id.as_deref(),
+            Some("chatcmpl-1")
+        );
+    }
+
+    #[tokio::test]
     async fn proxy_upstream_redirect_returns_502() {
         let (state, _dir) = create_test_state();
         let base_url = mock_upstream_redirect();
@@ -801,6 +1020,39 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status, axum::http::StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn upstream_truncated_body_is_not_reported_as_too_large() {
+        // A reset mid-body and an oversized body both stop the read part-way;
+        // the message is the only thing that tells them apart, and the request
+        // log is where it has to be right.
+        let (state, _dir) = create_test_state();
+        let base_url = mock_upstream_truncated_body();
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            &base_url,
+            "test-model",
+        );
+        let router = test_router(state);
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        )
+        .await;
+        assert_eq!(resp.status, axum::http::StatusCode::BAD_GATEWAY);
+        let message = resp.json["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("interrupted"),
+            "a broken body must not be reported as an oversized one: {message}"
+        );
     }
 
     #[tokio::test]
@@ -830,7 +1082,7 @@ mod tests {
     #[tokio::test]
     async fn proxy_returns_408_when_upstream_never_responds() {
         let (mut state, _dir) = create_test_state();
-        state.config.proxy.timeout_secs = 1;
+        Arc::make_mut(&mut state.config).proxy.timeout_secs = 1;
         let base_url = mock_upstream_hanging();
         let raw_key = seed_provider_and_model(
             &state,
@@ -856,7 +1108,7 @@ mod tests {
     #[tokio::test]
     async fn proxy_stream_is_cut_at_idle_timeout() {
         let (mut state, _dir) = create_test_state();
-        state.config.proxy.sse_idle_timeout_secs = 1;
+        Arc::make_mut(&mut state.config).proxy.sse_idle_timeout_secs = 1;
         let base_url = mock_upstream_sse_silent(vec![
             r#"data: {"choices":[{"delta":{"content":"hello"}}]}"#.to_string(),
         ]);
@@ -963,6 +1215,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_models_proxy_rebuilds_its_cache_when_a_model_changes() {
+        let (state, _dir) = create_test_state();
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+            "test-model",
+        );
+        let router = test_router(state.clone());
+
+        assert!(state.cached_model_list().is_none());
+        let resp = send_request(&router, Method::GET, "/v1/models", Some(&raw_key), None).await;
+        assert_eq!(resp.json["data"].as_array().unwrap().len(), 1);
+        assert!(state.cached_model_list().is_some());
+
+        // The delete goes through the admin API, which has to drop the cached
+        // list; otherwise the next proxy call would still serve the old row.
+        let deleted = send_request(
+            &router,
+            Method::DELETE,
+            "/api/models/test-model",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+        assert!(state.cached_model_list().is_none());
+
+        let resp = send_request(&router, Method::GET, "/v1/models", Some(&raw_key), None).await;
+        assert!(resp.json["data"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn health_returns_ok_status() {
         let (state, _dir) = create_test_state();
         let router = test_router(state);
@@ -974,7 +1259,7 @@ mod tests {
     #[tokio::test]
     async fn health_detail_returns_version_and_uptime() {
         let (mut state, _dir) = create_test_state();
-        state.config.server.health_detail = true;
+        Arc::make_mut(&mut state.config).server.health_detail = true;
         let router = test_router(state);
         let resp = send_request(&router, Method::GET, "/health", None, None).await;
         assert_eq!(resp.status, axum::http::StatusCode::OK);

@@ -7,7 +7,7 @@ use crate::components::skeleton::logs_table_skeleton;
 use crate::components::style::{
     CLASS_BORDER_B, CLASS_BTN_PRIMARY, CLASS_CARD, CLASS_DETAIL_DIVIDER, CLASS_DETAIL_VALUE,
     CLASS_DETAIL_VALUE_MONO, CLASS_DETAIL_VALUE_PLAIN, CLASS_INPUT, CLASS_PAGE_TITLE,
-    CLASS_PILL_GREEN, CLASS_PILL_RED, CLASS_TEXT_MUTED,
+    CLASS_PILL_BLUE, CLASS_PILL_GREEN, CLASS_PILL_RED, CLASS_TEXT_MUTED,
 };
 use crate::components::table::DetailRow;
 use crate::components::table::timestamp_str;
@@ -15,8 +15,11 @@ use crate::components::use_page_title;
 use crate::time_utils::{date_str_to_ts, midnight_ts, now_timestamp, ts_to_date_str};
 use crate::{t, ts};
 
-fn latency_pill(latency_s: f64) -> &'static str {
-    if latency_s < 3.0 {
+/// Total time is shown in one neutral colour: it varies with the model and the
+/// prompt, so a threshold here would mark normal slow models as failures. Time
+/// to first token is the one that has a threshold.
+fn ttft_pill(ttft_s: f64) -> &'static str {
+    if ttft_s < 3.0 {
         CLASS_PILL_GREEN
     } else {
         CLASS_PILL_RED
@@ -199,7 +202,6 @@ pub fn LogsPage() -> impl IntoView {
     use_page_title(move || format!("{} - Ait", t!(LogQuery)()));
 
     let page = RwSignal::new(1u64);
-    let query_trigger = RwSignal::new(0u64);
     let per_page = RwSignal::new(10u64);
 
     let now = now_timestamp();
@@ -222,38 +224,36 @@ pub fn LogsPage() -> impl IntoView {
 
     let detail_item = RwSignal::new(None::<ProxyLogEntryResponse>);
 
+    // Snapshot of the filter inputs, taken when the user submits them.
+    //
+    // The resource below reads the snapshot rather than the live inputs: an
+    // input is edited far more often than it is submitted, and reading the
+    // live values is what let a filter quietly take effect the next time the
+    // user happened to paginate or change the page size.
+    let snapshot_filter = move || {
+        // An empty input means "no filter", which is what the backend expects
+        // when the field is left out of the query string.
+        let non_empty = |s: String| (!s.is_empty()).then_some(s);
+        api::ProxyLogFilter {
+            start_ts: start_ts.get_untracked(),
+            end_ts: end_ts.get_untracked(),
+            provider_name: non_empty(provider_name.get_untracked()),
+            model_name: non_empty(model_name.get_untracked()),
+            api_key_name: non_empty(api_key_name.get_untracked()),
+            client_ip: non_empty(client_ip.get_untracked()),
+            status: non_empty(status.get_untracked()),
+            endpoint: non_empty(endpoint.get_untracked()),
+            is_streaming: is_streaming.get_untracked(),
+        }
+    };
+    let applied = RwSignal::new(snapshot_filter());
+
     let logs_resource: LocalResource<Result<PaginatedResponse<ProxyLogEntryResponse>, ApiError>> =
         LocalResource::new(move || {
             let p = page.get();
             let pp = per_page.get();
-            let _ = query_trigger.get();
-
-            let s = start_ts.get_untracked();
-            let e = end_ts.get_untracked();
-            let pn = provider_name.get_untracked();
-            let mn = model_name.get_untracked();
-            let ak = api_key_name.get_untracked();
-            let ci = client_ip.get_untracked();
-            let st = status.get_untracked();
-            let ep = endpoint.get_untracked();
-            let ist = is_streaming.get_untracked();
-
-            async move {
-                api::fetch_proxy_logs(
-                    p,
-                    pp,
-                    s,
-                    e,
-                    if pn.is_empty() { None } else { Some(pn) },
-                    if mn.is_empty() { None } else { Some(mn) },
-                    if ak.is_empty() { None } else { Some(ak) },
-                    if ci.is_empty() { None } else { Some(ci) },
-                    if st.is_empty() { None } else { Some(st) },
-                    if ep.is_empty() { None } else { Some(ep) },
-                    ist,
-                )
-                .await
-            }
+            let filter = applied.get();
+            async move { api::fetch_proxy_logs(p, pp, &filter).await }
         });
 
     let total: Signal<u64> = Signal::derive(move || {
@@ -281,7 +281,7 @@ pub fn LogsPage() -> impl IntoView {
     });
 
     let do_query = move |_| {
-        query_trigger.set(query_trigger.get_untracked() + 1);
+        applied.set(snapshot_filter());
         page.set(1);
     };
 
@@ -298,6 +298,7 @@ pub fn LogsPage() -> impl IntoView {
         set_status.set(String::new());
         set_endpoint.set(String::new());
         set_is_streaming.set(None);
+        applied.set(snapshot_filter());
         page.set(1);
     };
 
@@ -572,7 +573,7 @@ pub fn LogsPage() -> impl IntoView {
                                                             <div class="flex items-center gap-1">
                                                                 <span class=format!(
                                                                     "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium {}",
-                                                                    CLASS_PILL_GREEN,
+                                                                    CLASS_PILL_BLUE,
                                                                 )>{format!("{:.2}s", latency_s(e.latency_ms))}</span>
                                                                 <Show
                                                                     when=move || e.is_streaming
@@ -588,7 +589,7 @@ pub fn LogsPage() -> impl IntoView {
                                                                         view! {
                                                                             <span class=format!(
                                                                                 "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium {}",
-                                                                                latency_pill(ttft_s),
+                                                                                ttft_pill(ttft_s),
                                                                             )>
                                                                                 <i class="fas fa-bolt text-xs"></i>
                                                                                 {format!("{:.2}s", ttft_s)}
@@ -677,6 +678,14 @@ pub fn LogsPage() -> impl IntoView {
                                 </DetailRow>
                                 <DetailRow label=ts!(UpstreamModel)>
                                     <span class=CLASS_DETAIL_VALUE>{item.upstream_model}</span>
+                                </DetailRow>
+                                <DetailRow label=ts!(UpstreamRequestId)>
+                                    <span class=CLASS_DETAIL_VALUE_MONO>
+                                        {item
+                                            .upstream_request_id
+                                            .clone()
+                                            .unwrap_or_else(|| "-".to_string())}
+                                    </span>
                                 </DetailRow>
                                 <DetailRow label=ts!(LogProviderType)>
                                     <span class=CLASS_DETAIL_VALUE>{item.provider_type}</span>

@@ -12,8 +12,8 @@ use crate::config::TrustedProxy;
 use crate::db::models::{BucketEntry, ModelDistEntry, TokenDistEntry};
 
 use crate::db::analytics::AnalyticsError;
-use crate::error::{AitError, internal_error};
-use crate::handlers::analytics::validate_ts_range;
+use crate::error::AitError;
+use crate::handlers::{analytics::validate_ts_range, db_call};
 
 /// Header name set by the upstream authenticator (e.g. Authelia via nginx).
 const REMOTE_USER_HEADER: &str = "remote-user";
@@ -72,16 +72,12 @@ pub async fn overview_stats(
     let range = validate_ts_range(q.start_ts, q.end_ts, state.config.log.retention_days)?;
     let range_mins = (range.end - range.start) as f64 / 60.0;
 
-    let db = state.db.clone();
-    let (provider_count, model_count) =
-        crate::run_blocking(move || -> Result<(usize, usize), crate::db::DbError> {
-            let p = db.count_providers()?;
-            let m = db.count_models()?;
-            Ok((p, m))
-        })
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?;
+    let (provider_count, model_count) = db_call(&state, move |db| {
+        let p = db.count_providers()?;
+        let m = db.count_models()?;
+        Ok((p, m))
+    })
+    .await?;
 
     let metrics = state
         .log_manager

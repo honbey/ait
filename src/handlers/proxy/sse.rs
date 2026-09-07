@@ -11,12 +11,31 @@ use tokio_util::sync::WaitForCancellationFutureOwned;
 use crate::db::{LogManager, ProxyEvent};
 use crate::providers::UpstreamProvider;
 
-use super::guard::{UsageTokens, parse_usage};
+use super::guard::{ID_KEY, USAGE_KEY, UsageTokens, parse_upstream_request_id, parse_usage};
 
 /// Cap for the event buffer. Standard SSE events are small; a buffer that
 /// exceeds this without an event boundary is either an NDJSON-style stream
 /// (split at the last newline) or a broken upstream (fail the stream).
 const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Whether `needle` occurs anywhere in `haystack`.
+///
+/// Used to gate the per-event JSON parses below: building a
+/// `serde_json::Value` to look for a field costs far more than a scan for the
+/// field's name, and a payload without the name cannot produce a value anyway.
+///
+/// The naive scan is deliberate, and the sizes are what make it the right
+/// choice: inputs are single SSE data lines - tens to a few hundred bytes,
+/// bounded in the worst case by `MAX_SSE_BUFFER_BYTES` - against needles of
+/// four and seven bytes, so this is a few hundred byte comparisons, well under
+/// a microsecond. `memchr::memmem` builds a finder with its skip table per
+/// call, which costs more than the scan it would replace at this size; it only
+/// pays off with a cached `Finder` over much longer haystacks. Re-measure
+/// before changing either the bound above or the shape of what is scanned.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    // `windows` panics when the needle is longer than the haystack.
+    needle.len() <= haystack.len() && haystack.windows(needle.len()).any(|w| w == needle)
+}
 
 pub(crate) struct SseTransformStream<S> {
     pub(crate) inner: S,
@@ -54,16 +73,30 @@ impl<S> SseTransformStream<S> {
     fn find_event_boundary(&mut self) -> Option<usize> {
         let start = self.scanned.min(self.buf.len());
         let hay = &self.buf[start..];
-        if let Some(i) = hay.windows(4).position(|w| w == b"\r\n\r\n") {
-            return Some(start + i + 4);
+        // Both terminators are located and the earlier one wins. Returning
+        // CRLF whenever it appears anywhere in the buffer would skip an event
+        // that had already ended with a bare LF, holding it back until the
+        // next CRLF-terminated event arrived.
+        let crlf = hay
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| start + i + 4);
+        let lf = hay
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .map(|i| start + i + 2);
+        match (crlf, lf) {
+            (Some(crlf), Some(lf)) => Some(crlf.min(lf)),
+            (Some(crlf), None) => Some(crlf),
+            (None, Some(lf)) => Some(lf),
+            (None, None) => {
+                // Nothing found: mark the scan position, keeping the last 3
+                // bytes unmarked so a boundary completed by the next chunk is
+                // still seen.
+                self.scanned = self.buf.len().saturating_sub(3);
+                None
+            }
         }
-        if let Some(i) = hay.windows(2).position(|w| w == b"\n\n") {
-            return Some(start + i + 2);
-        }
-        // Nothing found: mark the scan position, keeping the last 3 bytes
-        // unmarked so a boundary completed by the next chunk is still seen.
-        self.scanned = self.buf.len().saturating_sub(3);
-        None
     }
 
     /// If the buffer exceeds the cap without an event boundary, split at the
@@ -101,6 +134,12 @@ impl<S> SseTransformStream<S> {
     }
 
     fn try_extract_usage_from(&mut self, payload: &[u8]) {
+        // `usage` only ever appears in the terminal event, but every data line
+        // used to be parsed to look for it. A payload without the field cannot
+        // yield a count, so skip the parse instead.
+        if !contains_bytes(payload, USAGE_KEY) {
+            return;
+        }
         let tokens = parse_usage(payload);
         if tokens.prompt_tokens.is_some_and(|v| v > 0)
             || tokens.completion_tokens.is_some_and(|v| v > 0)
@@ -166,6 +205,14 @@ impl<S> SseTransformStream<S> {
         Poll::Ready(None)
     }
 
+    /// Take the upstream's id from a payload when the response header did not
+    /// carry one; later events repeat it, so only the first one matters.
+    fn try_extract_upstream_request_id(&mut self, payload: &[u8]) {
+        if self.event.upstream_request_id.is_none() && contains_bytes(payload, ID_KEY) {
+            self.event.upstream_request_id = parse_upstream_request_id(payload);
+        }
+    }
+
     fn transform_event(&mut self, event: &[u8]) -> Vec<u8> {
         let Ok(text) = std::str::from_utf8(event) else {
             return event.to_vec();
@@ -182,6 +229,7 @@ impl<S> SseTransformStream<S> {
                 .map(|rest| rest.strip_prefix(' ').unwrap_or(rest));
             if let Some(payload) = payload {
                 self.try_extract_usage_from(payload.as_bytes());
+                self.try_extract_upstream_request_id(payload.as_bytes());
                 let transformed = self
                     .upstream
                     .transform_response(payload.as_bytes(), &self.model_name);
@@ -282,7 +330,9 @@ where
                     }
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    this.event.error_message = Some(e.to_string());
+                    // Brief on purpose: the request log is readable from the
+                    // console, and a transport error carries the upstream URL.
+                    this.event.error_message = Some("upstream stream error".to_string());
                     this.finalize_log();
                     this.done = true;
                     return Poll::Ready(Some(Err(e)));
@@ -308,27 +358,13 @@ mod tests {
     use tokio::time::sleep;
     use tokio_util::sync::CancellationToken;
 
-    struct MockUpstream;
+    struct MockUpstream {
+        core: crate::providers::ProviderCore,
+    }
 
-    #[async_trait::async_trait]
     impl UpstreamProvider for MockUpstream {
-        async fn build_request(
-            &self,
-            _client: &reqwest::Client,
-            _body: serde_json::Value,
-            _stream: bool,
-            _upstream_model: &str,
-            _upstream_path: &str,
-        ) -> Result<reqwest::Request, String> {
-            unreachable!()
-        }
-
-        fn transform_response(&self, body: &[u8], model_name: &str) -> Vec<u8> {
-            let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
-                return body.to_vec();
-            };
-            crate::providers::inject_default_shadow(&mut val, model_name);
-            serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec())
+        fn core(&self) -> &crate::providers::ProviderCore {
+            &self.core
         }
     }
 
@@ -358,7 +394,9 @@ mod tests {
             inner,
             buf: bytes::BytesMut::new(),
             scanned: 0,
-            upstream: Arc::new(MockUpstream),
+            upstream: Arc::new(MockUpstream {
+                core: crate::test_utils::test_provider_core(),
+            }),
             model_name: "test-model".to_string(),
             user_tokens: None,
             log_manager,
@@ -451,6 +489,60 @@ mod tests {
         assert_eq!(s.find_event_boundary(), Some(3));
     }
 
+    fn stream_with_buffer(
+        buf: &[u8],
+    ) -> SseTransformStream<impl Stream<Item = Result<bytes::Bytes, std::io::Error>>> {
+        let (state, _dir) = create_test_state_fast_logs();
+        let mut s = make_stream(
+            stream::iter(Vec::<Result<bytes::Bytes, std::io::Error>>::new()),
+            state.log_manager,
+        );
+        s.buf.extend_from_slice(buf);
+        s
+    }
+
+    #[tokio::test]
+    async fn find_event_boundary_takes_the_earliest_terminator() {
+        // The first event ends with a bare LF, the second with CRLF. Preferring
+        // CRLF would hold the first event back until the second arrived.
+        let mut s = stream_with_buffer(b"data: one\n\ndata: two\r\n\r\n");
+        assert_eq!(s.find_event_boundary(), Some(11));
+    }
+
+    #[tokio::test]
+    async fn find_event_boundary_still_takes_crlf_when_it_comes_first() {
+        // Same mix, other order: the CRLF boundary is the earlier one, so it
+        // wins — the fix must not simply prefer LF.
+        let mut s = stream_with_buffer(b"data: one\r\n\r\ndata: two\n\n");
+        assert_eq!(s.find_event_boundary(), Some(13));
+    }
+
+    #[tokio::test]
+    async fn a_mixed_terminator_buffer_still_emits_two_events() {
+        // What the client sees was always correct — `transform_event` re-emits
+        // the blank line — so the fix is about flushing sooner, not about
+        // repairing the payload.
+        let mut s = stream_with_buffer(b"data: one\n\ndata: two\r\n\r\n");
+        let out = s.transform_event(&s.buf.clone());
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("\n\n").count(), 2, "output was {text:?}");
+    }
+
+    #[tokio::test]
+    async fn transform_event_records_the_upstream_request_id() {
+        let (state, _dir) = create_test_state_fast_logs();
+        let mut s = make_stream(
+            stream::iter(Vec::<Result<bytes::Bytes, _>>::new()),
+            state.log_manager,
+        );
+        s.transform_event(b"data: {\"id\":\"chatcmpl-9\",\"choices\":[]}\n\n");
+        assert_eq!(s.event.upstream_request_id.as_deref(), Some("chatcmpl-9"));
+        // A header-sourced id wins over whatever later payloads carry.
+        s.event.upstream_request_id = Some("from-header".to_string());
+        s.transform_event(b"data: {\"id\":\"chatcmpl-10\"}\n\n");
+        assert_eq!(s.event.upstream_request_id.as_deref(), Some("from-header"));
+    }
+
     #[tokio::test]
     async fn transform_event_rewrites_data_lines() {
         let (state, _dir) = create_test_state_fast_logs();
@@ -524,6 +616,15 @@ mod tests {
         let payload = br#"{"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#;
         s.try_extract_usage_from(payload);
         assert!(s.user_tokens.is_none());
+    }
+
+    #[test]
+    fn contains_bytes_needs_the_whole_needle() {
+        // A payload shorter than the needle must not panic inside `windows`,
+        // and a near miss must not count as a hit.
+        assert!(!contains_bytes(b"\"us", b"\"usage\""));
+        assert!(contains_bytes(b"{\"usage\":{}}", b"\"usage\""));
+        assert!(!contains_bytes(b"{\"user\":1}", b"\"usage\""));
     }
 
     #[tokio::test]

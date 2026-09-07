@@ -39,6 +39,13 @@ pub(crate) fn flush_buffer(
 ///
 /// The explicit transaction is kept so a failure part-way through still rolls
 /// the whole batch back instead of leaving half a batch behind.
+///
+/// Both failure paths also roll back defensively. The worker runs this under
+/// the query watchdog, which can interrupt anywhere - including between BEGIN
+/// and COMMIT - and an interrupted batch used to leave the connection inside
+/// its transaction. Every later BEGIN then failed, so the worker kept
+/// dropping batches for the rest of the process lifetime instead of losing
+/// just the one that was cut short.
 pub(crate) fn flush_events(conn: &Connection, events: &[LogEvent]) -> bool {
     let mut access = Vec::new();
     let mut proxy = Vec::new();
@@ -53,7 +60,17 @@ pub(crate) fn flush_events(conn: &Connection, events: &[LogEvent]) -> bool {
     }
 
     if let Err(e) = conn.execute_batch("BEGIN TRANSACTION") {
-        error!("[logs] begin tx failed: {e}");
+        warn!("[logs] begin tx failed: {e}");
+        // Almost always an earlier batch left its transaction open. Clearing
+        // it here is what makes the next flush succeed again; failing to do
+        // so turned one interrupted batch into a permanent logging outage.
+        //
+        // Warn, not error: a database that stays unusable fails here on every
+        // flush, and at a one-second interval that is a log storm rather than
+        // a signal. `flush_buffer` reports the dropped batch separately.
+        if let Err(rb) = conn.execute_batch("ROLLBACK") {
+            warn!("[logs] rollback after failed begin failed: {rb}");
+        }
         return false;
     }
 
@@ -68,13 +85,21 @@ pub(crate) fn flush_events(conn: &Connection, events: &[LogEvent]) -> bool {
 
     if appended.is_ok() {
         if let Err(e) = conn.execute_batch("COMMIT") {
-            error!("[logs] commit failed: {e}");
+            warn!("[logs] commit failed: {e}");
+            // The batch may or may not have landed. Rolling back is a no-op
+            // when it did and restores the connection when it did not, so the
+            // next flush is not stuck outside a usable transaction.
+            if let Err(rb) = conn.execute_batch("ROLLBACK") {
+                warn!("[logs] rollback after failed commit failed: {rb}");
+            }
             return false;
         }
         true
     } else {
         if let Err(e) = conn.execute_batch("ROLLBACK") {
-            error!("[logs] rollback failed: {e}");
+            // Warn: the append above already reported the real failure at
+            // error level, and this only says the connection was left dirty.
+            warn!("[logs] rollback failed: {e}");
         }
         false
     }
@@ -125,6 +150,7 @@ fn append_proxies(conn: &Connection, events: &[&ProxyEvent]) -> Result<()> {
             e.response_body_size,
             e.error_message,
             e.client_ip,
+            e.upstream_request_id,
         ])?;
     }
     appender.flush()
@@ -150,6 +176,8 @@ fn append_audits(conn: &Connection, events: &[&AuditEvent]) -> Result<()> {
 
 pub(crate) fn cleanup_expired(conn: &Connection, retention_days: u64) {
     let cutoff = (Utc::now() - chrono::Duration::days(retention_days as i64)).naive_utc();
+    // The table name is interpolated, so it must stay a literal from the list
+    // below: taking it from config would turn this into SQL injection.
     for table in &["access_log", "proxy_log", "audit_log"] {
         match conn.execute(
             &format!("DELETE FROM {table} WHERE timestamp < ?1"),
@@ -159,5 +187,43 @@ pub(crate) fn cleanup_expired(conn: &Connection, retention_days: u64) {
             Ok(_) => {}
             Err(e) => warn!("[logs] cleanup {table} failed: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::logger::create_schema;
+
+    fn access_event() -> LogEvent {
+        LogEvent::Access(AccessEvent {
+            timestamp: Utc::now(),
+            request_id: "req-1".to_string(),
+            method: "GET".to_string(),
+            path: "/health".to_string(),
+            status: 200,
+            latency_ms: 1,
+            client_ip: None,
+        })
+    }
+
+    #[test]
+    fn an_interrupted_batch_leaves_no_transaction_open() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+
+        // Stands in for a batch the watchdog interrupted between BEGIN and
+        // COMMIT: the connection reaches the next flush still inside it.
+        conn.execute_batch("BEGIN TRANSACTION").unwrap();
+        assert!(!flush_events(&conn, &[access_event()]));
+
+        // The connection must be usable again. Staying inside that transaction
+        // made every later BEGIN fail, which stopped all logging for the rest
+        // of the process lifetime instead of losing the one interrupted batch.
+        conn.execute_batch("BEGIN TRANSACTION")
+            .expect("the interrupted transaction must have been rolled back");
+        conn.execute_batch("ROLLBACK").unwrap();
+
+        assert!(flush_events(&conn, &[access_event()]));
     }
 }

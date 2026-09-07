@@ -105,6 +105,7 @@
   "total_count": "{{ count }} total",
   "updated_at": "Updated At",
   "upstream_model": "Upstream Model",
+  "upstream_request_id": "Upstream Request ID",
   "username": "Username",
   "version": "Version"
 }

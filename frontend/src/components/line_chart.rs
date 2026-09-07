@@ -75,14 +75,18 @@ pub fn LineChart(
     let dark = use_context::<Memo<bool>>();
 
     Effect::new(move || {
+        // Checked before the option is built: while ECharts is still loading
+        // there is nothing to apply it to, and reading the chart first keeps
+        // every data change from serializing an option nobody consumes.
+        let Some(c) = chart.get() else {
+            return;
+        };
         let option = build_line_option(
             &x_data.get(),
             &series_list.get(),
             dark.map(|d| d.get()).unwrap_or(false),
         );
-        if let Some(c) = chart.get() {
-            c.set_option(&option);
-        }
+        c.set_option(&option);
     });
 
     view! { <div id=id node_ref=node class="h-64 w-full"></div> }

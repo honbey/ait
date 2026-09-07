@@ -28,6 +28,20 @@ pub fn create_test_db() -> (Database, TempDir) {
     (db, dir)
 }
 
+/// A `ProviderCore` for test providers. They exist to satisfy
+/// [`UpstreamProvider`](crate::providers::UpstreamProvider) and never send
+/// anything, so the URL points at a port nothing listens on.
+pub fn test_provider_core() -> crate::providers::ProviderCore {
+    crate::providers::ProviderCore::new(
+        &create_test_provider(
+            "test-provider",
+            ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+        ),
+        reqwest::Client::new(),
+    )
+}
+
 pub fn create_test_provider(id: &str, provider_type: ProviderType, base_url: &str) -> Provider {
     Provider {
         id: id.to_string(),
@@ -106,6 +120,7 @@ pub(crate) fn test_config(db_path: &str, log_path: &str) -> ConfigApp {
             axum: "info".to_string(),
             tower_http_trace: "info".to_string(),
             analytics_timeout_secs: 10,
+            proxy_log_timeout_secs: 30,
             analytics_workers: 2,
             duckdb_memory_limit_mb: 512,
             duckdb_threads: 2,
@@ -147,13 +162,18 @@ fn build_state(config: ConfigApp, dir: TempDir) -> (AppState, TempDir) {
     let db =
         Arc::new(Database::new(&config.database.path, config.database.reader_pool_size).unwrap());
     let log_manager = LogManager::new(&config.log).unwrap();
-    let dlp = DlpScanner::new(&config.security.dlp);
+    let dlp = DlpScanner::new(&config.security.dlp).unwrap();
     let http_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
+    // Same derivation `AppState::new` uses, so tests run against the
+    // production gate widths rather than a hardcoded stand-in that would hide
+    // a saturated gate.
+    let (proxy_gate, admin_gate) =
+        crate::app::gate_widths(crate::BLOCKING_THREADS, crate::app::sqlite_conns(&config));
     let state = AppState {
-        config,
+        config: Arc::new(config),
         db,
         http_client,
         log_manager,
@@ -161,14 +181,18 @@ fn build_state(config: ConfigApp, dir: TempDir) -> (AppState, TempDir) {
         shutdown_token: CancellationToken::new(),
         api_key_cache: Arc::new(DashMap::new()),
         negative_key_cache: Arc::new(DashMap::new()),
-        auth_lookup_permits: Arc::new(tokio::sync::Semaphore::new(64)),
+        auth_lookup_permits: Arc::new(tokio::sync::Semaphore::new(proxy_gate)),
+        model_lookup_permits: Arc::new(tokio::sync::Semaphore::new(proxy_gate)),
+        model_list_permits: Arc::new(tokio::sync::Semaphore::new(proxy_gate)),
+        admin_db_permits: Arc::new(tokio::sync::Semaphore::new(admin_gate)),
         model_cache: Arc::new(DashMap::new()),
         negative_model_cache: Arc::new(DashMap::new()),
         provider_cache: Arc::new(DashMap::new()),
+        model_list_cache: Arc::new(std::sync::Mutex::new(None)),
         ssrf_dns_cache: Arc::new(DashMap::new()),
         pinned_clients: Arc::new(DashMap::new()),
         key_revision: Arc::new(AtomicU64::new(0)),
-        dlp,
+        dlp: Arc::new(dlp),
     };
     (state, dir)
 }
@@ -232,6 +256,7 @@ pub fn make_proxy_event(model: &str, status: &str, total_tokens: i64) -> ProxyEv
         response_body_size: Some(1024),
         error_message: None,
         client_ip: Some("127.0.0.1".to_string()),
+        upstream_request_id: None,
     }
 }
 
@@ -549,6 +574,50 @@ pub fn mock_upstream_sse_server(events: Vec<String>) -> String {
                 }
             }));
             axum::serve(listener, app).await.unwrap();
+        });
+    });
+
+    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+}
+
+/// Start a mock upstream server that writes part of a JSON body and then
+/// breaks the stream. Exercises the transport-error path, which has to be
+/// told apart from the response-size cap: both abort mid-body, and the
+/// difference is the only clue an operator gets.
+pub fn mock_upstream_truncated_body() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
+
+            while let Ok((mut socket, _)) = listener.accept().await {
+                // Written by hand rather than with axum: a short axum
+                // response is buffered, and a stream error then breaks the
+                // connection before the status line ever leaves, which reads
+                // as a connect failure rather than a broken body.
+                let mut request = [0u8; 8192];
+                let _ = socket.read(&mut request).await;
+
+                // A head promising far more than is delivered, then a close
+                // part-way through it.
+                let head = b"HTTP/1.1 200 OK\r\n\
+                             content-type: application/json\r\n\
+                             content-length: 4096\r\n\
+                             \r\n";
+                let _ = socket.write_all(head).await;
+                let _ = socket.write_all(br#"{"choices":[{"#).await;
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            }
         });
     });
 

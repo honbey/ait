@@ -28,7 +28,6 @@ type ApiKeyModal = EntityModal<ApiKey>;
 struct ApiKeysStore {
     #[store(key: String = |k: &ApiKey| k.id.clone())]
     items: Vec<ApiKey>,
-    error: Option<String>,
 }
 
 fn default_expiry_str() -> String {
@@ -56,13 +55,10 @@ pub fn ApiKeysPage() -> impl IntoView {
 
     let api_keys_rsc = LocalResource::new(move || async move { api::fetch_api_keys().await });
 
-    let _sync_store = Effect::new(move |_| match api_keys_rsc.get() {
-        Some(Ok(items)) => {
+    let _sync_store = Effect::new(move |_| {
+        if let Some(Ok(items)) = api_keys_rsc.get() {
             state.items().patch(items);
-            state.error().set(None);
         }
-        Some(Err(ref e)) => state.error().set(Some(e.to_string())),
-        None => {}
     });
 
     let on_close = move || modal.set(ApiKeyModal::Closed);
@@ -188,102 +184,7 @@ pub fn ApiKeysPage() -> impl IntoView {
 
         {move || match (modal.get(), created_raw_key.get()) {
             (_, Some((raw, raw_name))) => {
-                let copy_error = RwSignal::new(String::new());
-                let copy_action: Action<String, Result<(), ()>> = Action::new_local(move |
-                    input: &String|
-                {
-                    let input = input.clone();
-                    async move {
-                        match (|| -> Option<web_sys::Clipboard> {
-                            Some(web_sys::window()?.navigator().clipboard())
-                        })() {
-                            Some(cb) => {
-                                let promise = cb.write_text(&input);
-                                match wasm_bindgen_futures::JsFuture::from(promise).await {
-                                    Ok(_) => Ok(()),
-                                    Err(e) => {
-                                        leptos::logging::error!("Clipboard write failed: {:?}", e);
-                                        copy_error.set(ts!(ClipboardCopyFailed));
-                                        Err(())
-                                    }
-                                }
-                            }
-                            None => {
-                                leptos::logging::error!("Clipboard not available");
-                                copy_error.set(ts!(ClipboardCopyFailed));
-                                Err(())
-                            }
-                        }
-                    }
-                });
-                view! {
-                    <ModalShell
-                        on_close=move || {
-                            created_raw_key.set(None);
-                            on_close();
-                        }
-                        title=ts!(ApiKeyCreate)
-                    >
-                        <div class="space-y-4">
-                            <p class="text-sm text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/30 px-3 py-2 rounded-lg">
-                                {t!(ApiKeyRawKeyHint)}
-                            </p>
-                            <div>
-                                <label class=format!(
-                                    "text-sm {}",
-                                    CLASS_TEXT_MUTED,
-                                )>{t!(ApiKeyName)}</label>
-                                <p class="text-gray-900 dark:text-ink-100 font-medium mt-0.5">
-                                    {raw_name.clone()}
-                                </p>
-                            </div>
-                            <div>
-                                <label class=format!(
-                                    "text-sm {}",
-                                    CLASS_TEXT_MUTED,
-                                )>{t!(ApiKeyKey)}</label>
-                                <div class="flex items-center gap-2 mt-0.5">
-                                    <div class="flex-1 bg-gray-100 dark:bg-ink-800 px-3 py-2 rounded-lg text-sm font-mono break-all text-gray-800 dark:text-ink-200 select-all">
-                                        {raw.clone()}
-                                    </div>
-                                    <button
-                                        class="shrink-0 px-3 py-2 text-sm text-gray-600 dark:text-ink-300 hover:text-gray-800 dark:hover:text-ink-100 border border-gray-300 dark:border-ink-600 rounded-lg transition-colors cursor-pointer active:scale-95"
-                                        on:click=move |_| {
-                                            copy_action.dispatch(raw.clone());
-                                        }
-                                    >
-                                        <i class="fas fa-copy"></i>
-                                    </button>
-                                </div>
-                            </div>
-                            {move || match copy_action.value().get() {
-                                Some(Ok(())) => {
-                                    view! {
-                                        <p class="text-sm text-green-600 dark:text-green-400">
-                                            {t!(CopiedSuccess)}
-                                        </p>
-                                    }
-                                        .into_any()
-                                }
-                                Some(Err(())) => view! { <ErrorText msg=copy_error /> }.into_any(),
-                                None => ().into_any(),
-                            }}
-                            <div class="flex justify-end">
-                                <button
-                                    type="button"
-                                    class=CLASS_BTN_PRIMARY
-                                    on:click=move |_| {
-                                        created_raw_key.set(None);
-                                        on_close();
-                                    }
-                                >
-                                    {t!(Close)}
-                                </button>
-                            </div>
-                        </div>
-                    </ModalShell>
-                }
-                    .into_any()
+                view! { <CreatedKeyPanel raw name=raw_name created_raw_key on_close /> }.into_any()
             }
             (ApiKeyModal::Add, None) => {
                 view! { <ApiKeyFormModal created_raw_key on_close on_refetch=do_refetch /> }
@@ -314,6 +215,10 @@ pub fn ApiKeysPage() -> impl IntoView {
                     state.items().write().retain(|k| k.id != key_id);
                     on_close();
                 };
+                // Built inside a render closure, so this is not disposed with
+                // the modal: it accumulates in the page's arena until the page
+                // is left. At open/close frequency that is negligible; it needs
+                // a component of its own if this ever renders per row.
                 view! {
                     <DeleteConfirmModal
                         entity_name=Box::new(t!(ApiKey))
@@ -552,6 +457,102 @@ fn ApiKeyDetailModal(
                 </DetailRow>
             </div>
             <DetailCloseButton on_close />
+        </ModalShell>
+    }
+}
+
+/// The raw key, shown once immediately after it is created.
+///
+/// Its own component so the copy signal and action are created under an owner
+/// that is disposed with the panel. Built inline in the caller's render
+/// closure they were re-created every time that closure re-ran and left
+/// behind in the arena.
+#[component]
+fn CreatedKeyPanel(
+    raw: String,
+    name: String,
+    created_raw_key: RwSignal<Option<(String, String)>>,
+    on_close: impl Fn() + 'static + Clone + Send,
+) -> impl IntoView {
+    let copy_error = RwSignal::new(String::new());
+    let copy_action: Action<String, Result<(), ()>> = Action::new_local(move |input: &String| {
+        let input = input.clone();
+        async move {
+            match (|| -> Option<web_sys::Clipboard> {
+                Some(web_sys::window()?.navigator().clipboard())
+            })() {
+                Some(cb) => {
+                    let promise = cb.write_text(&input);
+                    match wasm_bindgen_futures::JsFuture::from(promise).await {
+                        Ok(_) => Ok(()),
+                        Err(e) => {
+                            leptos::logging::error!("Clipboard write failed: {:?}", e);
+                            copy_error.set(ts!(ClipboardCopyFailed));
+                            Err(())
+                        }
+                    }
+                }
+                None => {
+                    leptos::logging::error!("Clipboard not available");
+                    copy_error.set(ts!(ClipboardCopyFailed));
+                    Err(())
+                }
+            }
+        }
+    });
+
+    let close = move || {
+        created_raw_key.set(None);
+        on_close();
+    };
+    let close_shell = close.clone();
+    let close_button = close.clone();
+    let raw_for_copy = raw.clone();
+
+    view! {
+        <ModalShell on_close=close_shell title=ts!(ApiKeyCreate)>
+            <div class="space-y-4">
+                <p class="text-sm text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/30 px-3 py-2 rounded-lg">
+                    {t!(ApiKeyRawKeyHint)}
+                </p>
+                <div>
+                    <label class=format!("text-sm {}", CLASS_TEXT_MUTED)>{t!(ApiKeyName)}</label>
+                    <p class="text-gray-900 dark:text-ink-100 font-medium mt-0.5">{name}</p>
+                </div>
+                <div>
+                    <label class=format!("text-sm {}", CLASS_TEXT_MUTED)>{t!(ApiKeyKey)}</label>
+                    <div class="flex items-center gap-2 mt-0.5">
+                        <div class="flex-1 bg-gray-100 dark:bg-ink-800 px-3 py-2 rounded-lg text-sm font-mono break-all text-gray-800 dark:text-ink-200 select-all">
+                            {raw}
+                        </div>
+                        <button
+                            class="shrink-0 px-3 py-2 text-sm text-gray-600 dark:text-ink-300 hover:text-gray-800 dark:hover:text-ink-100 border border-gray-300 dark:border-ink-600 rounded-lg transition-colors cursor-pointer active:scale-95"
+                            on:click=move |_| {
+                                copy_action.dispatch(raw_for_copy.clone());
+                            }
+                        >
+                            <i class="fas fa-copy"></i>
+                        </button>
+                    </div>
+                </div>
+                {move || match copy_action.value().get() {
+                    Some(Ok(())) => {
+                        view! {
+                            <p class="text-sm text-green-600 dark:text-green-400">
+                                {t!(CopiedSuccess)}
+                            </p>
+                        }
+                            .into_any()
+                    }
+                    Some(Err(())) => view! { <ErrorText msg=copy_error /> }.into_any(),
+                    None => ().into_any(),
+                }}
+                <div class="flex justify-end">
+                    <button type="button" class=CLASS_BTN_PRIMARY on:click=move |_| close_button()>
+                        {t!(Close)}
+                    </button>
+                </div>
+            </div>
         </ModalShell>
     }
 }

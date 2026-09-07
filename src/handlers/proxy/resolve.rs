@@ -9,72 +9,11 @@ use std::time::Instant;
 
 use axum::{Json, http::StatusCode};
 
-use crate::app::{AppState, NEGATIVE_CACHE_TTL};
+use crate::app::{AppState, NEGATIVE_CACHE_TTL, acquire_gate, insert_capped};
 use crate::db::{Model, Provider};
 use crate::error::{AitError, internal_error, not_found};
 use crate::middleware::CACHE_TTL;
 use crate::providers::{UpstreamProvider, create_provider};
-
-/// Cache entries that know when they were written.
-///
-/// `insert_capped` is generic over the value type, so it cannot reach a
-/// timestamp on its own; the caches that go through it expose theirs here.
-trait TimestampedEntry {
-    fn inserted_at(&self) -> Instant;
-}
-
-impl TimestampedEntry for Instant {
-    fn inserted_at(&self) -> Instant {
-        *self
-    }
-}
-
-impl<T> TimestampedEntry for (T, Instant) {
-    fn inserted_at(&self) -> Instant {
-        self.1
-    }
-}
-
-/// Insert into a cache, evicting the oldest entry once the cap is reached.
-///
-/// Dropping the new entry instead would stop caching altogether: hot entries
-/// slide their timestamp on every hit (see `resolve_model_and_provider`), so
-/// they never age out during cleanup and the cache stays pinned at the cap
-/// forever.
-///
-/// `DashMap::len` is approximate under concurrency, so a cache stays bounded
-/// within a small multiple of `cache_max_entries`.
-///
-/// Shared by the model cache and the negative model cache (keys come from
-/// request bodies and are therefore attacker-controlled) and the provider
-/// cache, so all three enforce the cap.
-fn insert_capped<V: TimestampedEntry>(
-    map: &dashmap::DashMap<String, V>,
-    key: &str,
-    entry: V,
-    max_entries: usize,
-) {
-    if max_entries == 0 {
-        return;
-    }
-    // Refreshing an existing key must not count against the cap.
-    if map.contains_key(key) {
-        map.insert(key.to_string(), entry);
-        return;
-    }
-    if map.len() >= max_entries {
-        // Clone the key and let the iterator (and the shard read lock it
-        // holds) go before removing; parking_lot's RwLock is not reentrant.
-        let oldest = map
-            .iter()
-            .min_by_key(|e| e.value().inserted_at())
-            .map(|e| e.key().clone());
-        if let Some(oldest) = oldest {
-            map.remove(&oldest);
-        }
-    }
-    map.insert(key.to_string(), entry);
-}
 
 /// Resolve the model the client named, and the provider that serves it.
 ///
@@ -100,9 +39,14 @@ pub(crate) async fn resolve_model_and_provider(
     }
 
     let cached = state.model_cache.get_mut(model_name).and_then(|mut entry| {
-        if entry.1.elapsed() < CACHE_TTL {
-            // slide positive entries so hot models stay cached
-            entry.1 = Instant::now();
+        let age = entry.1.elapsed();
+        if age < CACHE_TTL {
+            // Slide positive entries so hot models stay cached. Only once a
+            // slice of the TTL is gone, though: refreshing on every hit would
+            // take a shard write lock for what is otherwise a pure read.
+            if age >= CACHE_TTL / 4 {
+                entry.1 = Instant::now();
+            }
             Some(entry.0.clone())
         } else {
             None
@@ -115,7 +59,13 @@ pub(crate) async fn resolve_model_and_provider(
     let db = state.db.clone();
     let name = model_name.to_string();
     let max_entries = state.config.server.cache_max_entries as usize;
-    match crate::run_blocking(move || db.resolve_model(&name)).await {
+    // Hold a permit only for the DB call: a flood of distinct unknown names
+    // parks here instead of occupying one blocking thread per request while
+    // it waits on the reader pool. Requests queue rather than fail closed.
+    let permit = acquire_gate(&state.model_lookup_permits).await?;
+    let result = crate::run_blocking(move || db.resolve_model(&name)).await;
+    drop(permit);
+    match result {
         Ok(Ok(Some((m, p)))) => {
             let upstream = create_provider(&p, state.http_client.clone());
             insert_capped(
@@ -156,8 +106,12 @@ pub(crate) fn cached_upstream(state: &AppState, provider: &Provider) -> Arc<dyn 
         .provider_cache
         .get_mut(&provider.id)
         .and_then(|mut entry| {
-            if entry.1.elapsed() < CACHE_TTL {
-                entry.1 = Instant::now();
+            let age = entry.1.elapsed();
+            if age < CACHE_TTL {
+                // Same sliding rule as the model cache above.
+                if age >= CACHE_TTL / 4 {
+                    entry.1 = Instant::now();
+                }
                 Some(entry.0.clone())
             } else {
                 None
@@ -183,19 +137,36 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    struct MockProvider;
+    struct MockProvider {
+        core: crate::providers::ProviderCore,
+    }
 
-    #[async_trait::async_trait]
     impl UpstreamProvider for MockProvider {
-        async fn build_request(
-            &self,
-            _client: &reqwest::Client,
-            _body: serde_json::Value,
-            _stream: bool,
-            _upstream_model: &str,
-            _upstream_path: &str,
-        ) -> Result<reqwest::Request, String> {
-            Err("mock provider is not usable".to_string())
+        fn core(&self) -> &crate::providers::ProviderCore {
+            &self.core
+        }
+    }
+
+    #[tokio::test]
+    async fn model_lookup_permits_are_released_on_every_path() {
+        let (mut state, _dir) = crate::test_utils::create_test_state();
+        // A single permit: any path that returns without releasing it would
+        // leave every later lookup queued forever.
+        state.model_lookup_permits = Arc::new(tokio::sync::Semaphore::new(1));
+
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            let state = state.clone();
+            tasks.push(tokio::spawn(async move {
+                resolve_model_and_provider(&state, &format!("missing-{i}")).await
+            }));
+        }
+        for task in tasks {
+            let result = tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("a model lookup must release its permit")
+                .unwrap();
+            assert!(result.is_err(), "unknown model must not resolve");
         }
     }
 
@@ -307,7 +278,12 @@ mod tests {
                     insert_capped(
                         &evict_provider,
                         &format!("px{i}"),
-                        (Arc::new(MockProvider), Instant::now()),
+                        (
+                            Arc::new(MockProvider {
+                                core: crate::test_utils::test_provider_core(),
+                            }),
+                            Instant::now(),
+                        ),
                         MAX,
                     );
                 }
@@ -327,19 +303,13 @@ mod tests {
 
     #[test]
     fn insert_capped_bounds_provider_cache() {
-        struct NoopProvider;
+        struct NoopProvider {
+            core: crate::providers::ProviderCore,
+        }
 
-        #[async_trait::async_trait]
         impl UpstreamProvider for NoopProvider {
-            async fn build_request(
-                &self,
-                _client: &reqwest::Client,
-                _body: serde_json::Value,
-                _stream: bool,
-                _upstream_model: &str,
-                _upstream_path: &str,
-            ) -> Result<reqwest::Request, String> {
-                Err("noop provider is not usable".to_string())
+            fn core(&self) -> &crate::providers::ProviderCore {
+                &self.core
             }
         }
 
@@ -347,7 +317,9 @@ mod tests {
             dashmap::DashMap::new();
         let entry = || {
             (
-                Arc::new(NoopProvider) as Arc<dyn UpstreamProvider>,
+                Arc::new(NoopProvider {
+                    core: crate::test_utils::test_provider_core(),
+                }) as Arc<dyn UpstreamProvider>,
                 Instant::now(),
             )
         };

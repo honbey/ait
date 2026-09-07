@@ -71,6 +71,7 @@ flush_batch = 100
 channel_cap = 10000
 retention_every = 100
 analytics_timeout_secs = 10
+proxy_log_timeout_secs = 30
 analytics_workers = 2
 duckdb_memory_limit_mb = 512
 duckdb_threads = 2
@@ -155,6 +156,12 @@ ait -c /path/to/config.toml
 - [x] DeepSeek
 - [x] Zhipu
 - [x] OpenCode Go (OpenAI Compatible)
+
+## TODO
+
+- [ ] OIDC with Authelia
+- [ ] APIKey with OIDC Bearer
+- [ ] Backend use Leptos
 
 ## 许可证
 

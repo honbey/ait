@@ -1,4 +1,4 @@
-use crate::app::{AppState, NEGATIVE_CACHE_TTL};
+use crate::app::{AppState, NEGATIVE_CACHE_TTL, acquire_gate, insert_capped};
 use crate::config::TrustedProxy;
 use crate::db::{AccessEvent, ApiKeyContext, ApiKeyInfo, RequestId, hash_key};
 use crate::error::{AitError, REQUEST_ID, db_error, internal_error, unauthorized};
@@ -17,12 +17,18 @@ use uuid::Uuid;
 
 pub(crate) const CACHE_TTL: Duration = Duration::from_secs(300);
 
-/// Extract Bearer token from Authorization header.
+/// Extract the Bearer token from the Authorization header.
+///
+/// The scheme name is case-insensitive (RFC 7235) and some clients send
+/// `bearer`, so a fixed `Bearer ` prefix silently rejected them. The token is
+/// trimmed because an extra space after the scheme is not part of it.
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    let token = token.trim();
+    // A blank would hash to a fixed value and be rejected by the lookup
+    // anyway; refusing it here keeps one out of the caches.
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 fn verify_key(
@@ -46,11 +52,22 @@ pub async fn auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Result<Response, (StatusCode, Json<AitError>)> {
-    let client_ip = get_client_ip(
-        &req,
-        &state.config.server.trusted_proxies,
-        state.config.server.trusted_proxy_hops,
-    );
+    // Reused when `access_log_middleware` already resolved it - it wraps this
+    // middleware, so on the proxy path the answer is already in the request
+    // and re-parsing XFF and re-matching the trusted CIDRs would be the second
+    // pass over the same headers for the same result.
+    let client_ip = req
+        .extensions()
+        .get::<Option<IpAddr>>()
+        .copied()
+        .flatten()
+        .or_else(|| {
+            get_client_ip(
+                &req,
+                &state.config.server.trusted_proxies,
+                state.config.server.trusted_proxy_hops,
+            )
+        });
 
     if !state.config.auth.enabled {
         req.extensions_mut().insert(ApiKeyContext { name: None });
@@ -78,8 +95,13 @@ pub async fn auth_middleware(
 
     // Cache hit — every entry here is a valid key, so the TTL always slides.
     if let Some(mut entry) = state.api_key_cache.get_mut(&hash) {
-        if entry.1.elapsed() < CACHE_TTL {
-            entry.1 = Instant::now();
+        let age = entry.1.elapsed();
+        if age < CACHE_TTL {
+            // Only once a slice of the TTL is gone: sliding on every hit would
+            // take a shard write lock on the proxy hot path for a pure read.
+            if age >= CACHE_TTL / 4 {
+                entry.1 = Instant::now();
+            }
             let cached = entry.0.clone();
             drop(entry);
             verify_key(&cached, &mut req)?;
@@ -97,12 +119,7 @@ pub async fn auth_middleware(
     // Hold a permit only for the DB call: a flood of distinct invalid tokens
     // parks here instead of exhausting the blocking pool that every other DB
     // operation depends on. Requests queue rather than fail closed.
-    let permit = state
-        .auth_lookup_permits
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(internal_error)?;
+    let permit = acquire_gate(&state.auth_lookup_permits).await?;
     // Read the revision before the query: if a delete or update lands while
     // this lookup is in flight, the row it returns is already stale.
     let revision = state.key_revision.load(Ordering::Acquire);
@@ -120,9 +137,12 @@ pub async fn auth_middleware(
             // concurrent update touched would carry the old `enabled` flag.
             // Drop the read instead and let the next request reload it.
             if still_current {
-                state
-                    .api_key_cache
-                    .insert(hash, (info.clone(), Instant::now()));
+                insert_capped(
+                    &state.api_key_cache,
+                    &hash,
+                    (info.clone(), Instant::now()),
+                    state.config.server.cache_max_entries as usize,
+                );
             }
             verify_key(&info, &mut req)?;
         }
@@ -200,8 +220,11 @@ pub async fn access_log_middleware(
         &req,
         &state.config.server.trusted_proxies,
         state.config.server.trusted_proxy_hops,
-    )
-    .map(|ip| ip.to_string());
+    );
+    // Published for `auth_middleware`, which runs inside this layer and needs
+    // the same address: without this it would parse XFF and match the trusted
+    // CIDRs a second time over the same headers.
+    req.extensions_mut().insert(client_ip);
     req.extensions_mut().insert(RequestId(request_id.clone()));
     // Scope the id around the rest of the request so `AitError::into_response`
     // can stamp it into error bodies as they are built - no body rewriting.
@@ -222,7 +245,7 @@ pub async fn access_log_middleware(
         path,
         status,
         latency_ms: latency.as_millis() as i64,
-        client_ip,
+        client_ip: client_ip.map(|ip| ip.to_string()),
     });
 
     response
@@ -239,6 +262,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, StatusCode, header};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
     async fn create_key(router: &axum::Router, name: &str) -> String {
@@ -257,7 +281,7 @@ mod tests {
     #[tokio::test]
     async fn auth_disabled_skips_authentication() {
         let (mut state, _dir) = create_test_state();
-        state.config.auth.enabled = false;
+        Arc::make_mut(&mut state.config).auth.enabled = false;
         let router = test_router(state);
         let resp = send_request(&router, Method::GET, "/v1/models", None, None).await;
         assert_eq!(resp.status, StatusCode::OK);
@@ -274,6 +298,31 @@ mod tests {
 
         let resp2 = send_request(&router, Method::GET, "/v1/models", Some(&raw_key), None).await;
         assert_eq!(resp2.status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn api_key_cache_respects_cache_max_entries_at_insertion() {
+        // The cap has to hold when the entry is written, not only when the
+        // periodic sweep next runs: with a bare insert the cache could sit far
+        // above `cache_max_entries` for a whole cleanup interval.
+        let (mut state, _dir) = create_test_state();
+        Arc::make_mut(&mut state.config).server.cache_max_entries = 4;
+        let router = test_router(state.clone());
+
+        let mut keys = Vec::new();
+        for i in 0..8 {
+            keys.push(create_key(&router, &format!("key-{i}")).await);
+        }
+        for raw in &keys {
+            let resp = send_request(&router, Method::GET, "/v1/models", Some(raw), None).await;
+            assert_eq!(resp.status, StatusCode::OK);
+        }
+
+        assert!(
+            state.api_key_cache.len() <= 4,
+            "api key cache grew past the cap: {}",
+            state.api_key_cache.len()
+        );
     }
 
     #[tokio::test]

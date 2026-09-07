@@ -47,8 +47,11 @@ flush_batch = 100
 channel_cap = 10000
 # 每 flush_batch * retention_every 次写入后执行一次过期清理
 retention_every = 100
-# Analytics 查询超时（秒）
+# Analytics 聚合查询超时（秒）
 analytics_timeout_secs = 10
+# /api/data/proxy-log 单页查询超时（秒）。日志列表要在过滤后的全表上做
+# count + 排序，比上面的固定聚合更重，因此单独给一个更长的上限。
+proxy_log_timeout_secs = 30
 # 消费分析查询队列的 worker 数，每个 worker 持有一个 DuckDB 连接，
 # 因此即为并发查询上限；全部繁忙时新查询排队，超时后返回 503。范围 1-8。
 analytics_workers = 2
@@ -57,7 +60,7 @@ analytics_workers = 2
 duckdb_memory_limit_mb = 512
 # DuckDB 单查询线程数
 duckdb_threads = 2
-# 单个 DuckDB 操作（日志刷盘、过期清理、分析查询）的墙钟时间上限（秒）。
+# 单个 DuckDB 操作（日志刷盘、过期清理、分析查询）的强制时间上限（秒）。
 # 超时会被中断。这是兜底而非常规路径：2M 行的聚合约 10ms、过期清理约 90ms，
 # 只有病态扫描才可能触发——而一旦触发，它就是"请求慢"和"worker 永远 join
 # 不掉、进程退不了"之间的区别。设为 0 关闭看门狗。

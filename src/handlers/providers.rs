@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use strum::{EnumMessage, IntoEnumIterator};
 
 use crate::app::AppState;
-use crate::db::{AuditEvent, Provider, ProviderType, ProviderUpdate, RequestId};
-use crate::error::{AitError, internal_error, not_found};
-use crate::handlers::{ident_chars, validate_string};
+use crate::db::{Provider, ProviderType, ProviderUpdate, RequestId};
+use crate::error::{AitError, not_found};
+use crate::handlers::{audit, db_call, ident_chars, invalidate_provider, validate_string};
 use crate::ssrf;
 
 // ── Provider types ──
@@ -74,6 +74,25 @@ pub struct UpdateProviderRequest {
 
 // ── Validation ──
 
+const MAX_API_KEY_LEN: usize = 512;
+
+/// Trim and length-check an incoming upstream key.
+///
+/// The empty value means "no key" on create but "clear the key" on update, so
+/// the caller decides what an empty string turns into.
+fn normalize_api_key(input: Option<String>) -> Result<Option<String>, AitError> {
+    let Some(raw) = input else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim().to_string();
+    if trimmed.len() > MAX_API_KEY_LEN {
+        return Err(AitError::bad_request(format!(
+            "api_key must not exceed {MAX_API_KEY_LEN} characters"
+        )));
+    }
+    Ok(Some(trimmed))
+}
+
 fn validate_base_url(url: &str) -> Result<reqwest::Url, AitError> {
     // `[` / `]` allow IPv6 literal hosts; `%` allows percent-encoded labels.
     if !url.chars().all(|c| {
@@ -131,17 +150,7 @@ pub async fn create_provider(
     )
     .await
     .map_err(|e| e.into_response())?;
-    let api_key = input.api_key.and_then(|k| {
-        let t = k.trim().to_string();
-        if t.is_empty() { None } else { Some(t) }
-    });
-    if let Some(ref k) = api_key
-        && k.len() > 512
-    {
-        return Err(
-            AitError::bad_request("api_key must not exceed 512 characters").into_response(),
-        );
-    }
+    let api_key = normalize_api_key(input.api_key)?.filter(|k| !k.is_empty());
     let provider = Provider {
         id: String::new(),
         name,
@@ -152,20 +161,16 @@ pub async fn create_provider(
         created_at: chrono::DateTime::default(),
         updated_at: chrono::DateTime::default(),
     };
-    let db = state.db.clone();
-    let inserted = crate::run_blocking(move || db.insert_provider(provider))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?;
+    let inserted = db_call(&state, move |db| db.insert_provider(provider)).await?;
 
-    state.log_manager.log_audit(AuditEvent {
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        action: "create".into(),
-        resource: "provider".into(),
-        resource_id: inserted.id.clone(),
-        detail: None,
-    });
+    state.invalidate_model_list();
+    audit(
+        &state,
+        request_id,
+        "create",
+        "provider",
+        inserted.id.clone(),
+    );
 
     Ok((StatusCode::CREATED, Json(ProviderResponse::from(inserted))))
 }
@@ -173,11 +178,7 @@ pub async fn create_provider(
 pub async fn list_providers(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ProviderResponse>>, (StatusCode, Json<AitError>)> {
-    let db = state.db.clone();
-    let providers = crate::run_blocking(move || db.list_providers())
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?;
+    let providers = db_call(&state, move |db| db.list_providers()).await?;
     Ok(Json(
         providers.into_iter().map(ProviderResponse::from).collect(),
     ))
@@ -187,12 +188,9 @@ pub async fn get_provider(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<ProviderResponse>, (StatusCode, Json<AitError>)> {
-    let db = state.db.clone();
     let id_clone = id.clone();
-    let provider = crate::run_blocking(move || db.get_provider(&id_clone))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?
+    let provider = db_call(&state, move |db| db.get_provider(&id_clone))
+        .await?
         .ok_or_else(|| not_found(format!("Provider '{}' not found", id)))?;
 
     Ok(Json(ProviderResponse::from(provider)))
@@ -215,23 +213,8 @@ pub async fn update_provider(
             validate_base_url(&v)
         })
         .transpose()?;
-    let api_key = match input.api_key {
-        Some(k) => {
-            let t = k.trim().to_string();
-            if t.is_empty() {
-                Some(String::new())
-            } else {
-                if t.len() > 512 {
-                    return Err(
-                        AitError::bad_request("api_key must not exceed 512 characters")
-                            .into_response(),
-                    );
-                }
-                Some(t)
-            }
-        }
-        None => None,
-    };
+    // An empty string is the documented way to clear a stored key.
+    let api_key = normalize_api_key(input.api_key)?;
     if let Some(ref parsed) = parsed_url {
         ssrf::check_ssrf_config(
             parsed,
@@ -242,6 +225,12 @@ pub async fn update_provider(
         .await
         .map_err(|e| e.into_response())?;
     }
+    // Only a changed base_url makes the pinned client for this provider stale,
+    // and that is the one host whose entries have to go.
+    let new_host = parsed_url
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(str::to_string);
     let updates = ProviderUpdate {
         id: id.clone(),
         name,
@@ -250,29 +239,16 @@ pub async fn update_provider(
         api_key,
         enabled: input.enabled,
     };
-    let db = state.db.clone();
-    let provider = crate::run_blocking(move || db.update_provider(&updates))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?;
+    let provider = db_call(&state, move |db| db.update_provider(&updates)).await?;
 
-    state.provider_cache.remove(&id);
-    state.model_cache.retain(|_, v| v.0.1.id != id);
-    // Toggling `enabled` changes whether every model of this provider
-    // resolves, so the "unknown model" verdicts have to go as well.
-    state.negative_model_cache.clear();
-    // Pinned SSRF clients are pure derived state (rebuilt from the DNS cache
-    // on demand), so dropping them wholesale after a provider mutation is
-    // cheaper than tracking which host changed.
-    state.pinned_clients.clear();
-    state.log_manager.log_audit(AuditEvent {
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        action: "update".into(),
-        resource: "provider".into(),
-        resource_id: id,
-        detail: None,
-    });
+    invalidate_provider(&state, &id);
+    // Scoped to the host rather than the whole cache: every other provider's
+    // pinned client owns a live connection pool that a wholesale clear would
+    // drop, only for every request to rebuild it.
+    if let Some(host) = new_host {
+        ssrf::evict_pinned_clients(&state, &host);
+    }
+    audit(&state, request_id, "update", "provider", id);
 
     Ok(Json(ProviderResponse::from(provider)))
 }
@@ -282,28 +258,16 @@ pub async fn delete_provider(
     Extension(request_id): Extension<RequestId>,
     Path(id): Path<String>,
 ) -> Result<(StatusCode,), (StatusCode, Json<AitError>)> {
-    let db = state.db.clone();
     let id_clone = id.clone();
-    if !crate::run_blocking(move || db.delete_provider(&id_clone))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| AitError::from_db_error(e).into_response())?
-    {
+    if !db_call(&state, move |db| db.delete_provider(&id_clone)).await? {
         return Err(not_found(format!("Provider '{}' not found", id)));
     }
 
-    state.provider_cache.remove(&id);
-    state.model_cache.retain(|_, v| v.0.1.id != id);
-    state.negative_model_cache.clear();
-    state.pinned_clients.clear();
-    state.log_manager.log_audit(AuditEvent {
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        action: "delete".into(),
-        resource: "provider".into(),
-        resource_id: id,
-        detail: None,
-    });
+    invalidate_provider(&state, &id);
+    // No pinned-client eviction: the entries are keyed by host, so another
+    // provider on the same host keeps using them, and a host nobody points at
+    // anymore is dropped by the periodic cleanup instead of by this request.
+    audit(&state, request_id, "delete", "provider", id);
 
     Ok((StatusCode::NO_CONTENT,))
 }

@@ -7,22 +7,59 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
 use futures_util::StreamExt;
 use reqwest::Request;
 use tokio::time::sleep;
 use tracing::{trace, warn};
 
 use crate::app::AppState;
-use crate::db::{ApiKeyContext, ProxyEvent, RequestId};
+use crate::db::ProxyEvent;
 use crate::error::AitError;
 use crate::providers::UpstreamProvider;
 
-use super::guard::{ProxyLogGuard, UsageTokens, parse_usage};
+use super::guard::{ProxyLogGuard, UsageTokens, parse_upstream_request_id, parse_usage};
 use super::sse::SseTransformStream;
 
 /// Upper bound on the buffer pre-sized from `Content-Length`.
 const MAX_BODY_HINT_BYTES: usize = 1024 * 1024;
+
+/// Why a response body stopped being read.
+///
+/// The two are reported apart because collapsing them made a connection reset
+/// read as "upstream response too large" in the request log - the one place an
+/// operator looks when a call fails.
+enum BodyReadError {
+    /// The upstream broke off mid-body, so what arrived is incomplete.
+    Transport,
+    /// The body passed `proxy.max_response_body_bytes`.
+    TooLarge,
+}
+
+fn body_read_error_response(error: BodyReadError) -> (axum::http::StatusCode, Json<AitError>) {
+    match error {
+        BodyReadError::Transport => {
+            AitError::upstream_error(502, "upstream response interrupted").into_response()
+        }
+        BodyReadError::TooLarge => {
+            AitError::upstream_error(502, "upstream response too large").into_response()
+        }
+    }
+}
+
+/// Characters of a diagnostic string kept at warn level.
+///
+/// Deployments run at info, so warn lines are what an operator reads, while
+/// trace is off. Upstream error bodies and reqwest errors (which carry the
+/// full URL) are truncated here and logged in full at trace instead.
+const LOG_DETAIL_CHARS: usize = 512;
+
+fn truncate_detail(text: &str) -> String {
+    if text.len() <= LOG_DETAIL_CHARS {
+        return text.to_string();
+    }
+    let end = text.floor_char_boundary(LOG_DETAIL_CHARS);
+    format!("{}...", &text[..end])
+}
 
 /// Whether an upstream response header may be relayed to the client.
 ///
@@ -35,16 +72,18 @@ const MAX_BODY_HINT_BYTES: usize = 1024 * 1024;
 /// - Credential-ish headers, because the upstream request carries the
 ///   provider's key: an upstream that echoes it must not have it relayed.
 fn is_forwardable_upstream_header(name: &HeaderName) -> bool {
-    let lower = name.as_str().to_ascii_lowercase();
-    if !lower.starts_with("x-") {
+    // `HeaderName` stores its name normalized to lowercase, so `as_str` can be
+    // matched directly; lowercasing here allocated a String per header.
+    let name = name.as_str();
+    if !name.starts_with("x-") {
         // The one non-`x-` header worth relaying: upstreams use it on 429s.
-        return lower == "retry-after";
+        return name == "retry-after";
     }
     // A prefix rather than a fixed list for the forwarded family: vendors keep
     // adding variants, and every one of them describes the client's own path.
-    !lower.starts_with("x-forwarded-")
+    !name.starts_with("x-forwarded-")
         && !matches!(
-            lower.as_str(),
+            name,
             "x-real-ip" | "x-api-key" | "x-api-token" | "x-auth-token" | "x-authorization"
         )
 }
@@ -58,6 +97,15 @@ fn collect_x_headers(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
         }
     }
     filtered
+}
+
+/// The id the upstream reports for a call in its `x-request-id` response
+/// header, which it sets even when the payload has no `id`.
+fn upstream_request_id_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
 }
 
 /// Build a 502 error for upstream redirect responses.
@@ -82,7 +130,20 @@ pub(crate) async fn proxy_non_streamed(
     model_name: &str,
     provider: &crate::db::Provider,
     start: Instant,
-) -> Result<(impl IntoResponse, UsageTokens, i64, usize), (StatusCode, Json<AitError>)> {
+) -> Result<
+    // The upstream's own status travels back with the response: the caller
+    // records it, and the client sees what the upstream answered rather than a
+    // 200 the proxy invented.
+    (
+        impl IntoResponse,
+        UsageTokens,
+        i64,
+        usize,
+        Option<String>,
+        u16,
+    ),
+    (StatusCode, Json<AitError>),
+> {
     trace!(
         model = model_name,
         "proxy_non_streamed: execute start, elapsed={}ms",
@@ -96,7 +157,13 @@ pub(crate) async fn proxy_non_streamed(
     let response = match tokio::time::timeout(timeout, client.execute(request)).await {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => {
-            tracing::warn!("Failed to connect to provider '{}': {}", provider.name, e);
+            let detail = truncate_detail(&e.to_string());
+            tracing::warn!(
+                "Failed to connect to provider '{}': {}",
+                provider.name,
+                detail
+            );
+            trace!("Connection error for provider '{}': {}", provider.name, e);
             return Err(AitError::upstream_error(502, "upstream request failed").into_response());
         }
         Err(_) => {
@@ -116,6 +183,7 @@ pub(crate) async fn proxy_non_streamed(
 
     let ttfb = start.elapsed().as_millis() as i64;
     let status = response.status();
+    let upstream_id = upstream_request_id_header(response.headers());
 
     if status.is_redirection() {
         return Err(redirect_error(status, &provider.name));
@@ -151,19 +219,23 @@ pub(crate) async fn proxy_non_streamed(
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
-                tracing::warn!("Upstream body read error: {}", e);
+                let detail = truncate_detail(&e.to_string());
+                tracing::warn!("Upstream body read error: {}", detail);
+                trace!("Upstream body read error: {}", e);
+                BodyReadError::Transport
             })?;
             if body.len().saturating_add(chunk.len()) > max_body {
-                return Err(());
+                return Err(BodyReadError::TooLarge);
             }
             body.extend_from_slice(&chunk);
         }
-        Ok::<_, ()>(())
+        Ok::<_, BodyReadError>(())
     })
     .await
     .map_err(|_| AitError::upstream_error(408, "upstream read timeout").into_response())?
-    .map_err(|_| AitError::upstream_error(502, "upstream response too large").into_response())?;
+    .map_err(body_read_error_response)?;
     let bytes = body;
+    let upstream_id = upstream_id.or_else(|| parse_upstream_request_id(&bytes));
     trace!(
         model = model_name,
         body_size = bytes.len(),
@@ -173,19 +245,15 @@ pub(crate) async fn proxy_non_streamed(
 
     if !status.is_success() {
         let body_str = String::from_utf8_lossy(&bytes);
-        let truncated = if body_str.len() > 512 {
-            let end = body_str.floor_char_boundary(512);
-            format!("{}...", &body_str[..end])
-        } else {
-            body_str.to_string()
-        };
+        let truncated = truncate_detail(&body_str);
         warn!("[proxy] upstream error {}: {}", status, truncated);
+        trace!("[proxy] upstream error {} body: {}", status, body_str);
         // Keep the upstream error body out of the client response; it may
         // contain internal paths or stack traces.  Only the status message
         // reaches the client, the body is recorded in the request log.
         return Err(
             AitError::upstream_error(status.as_u16(), "upstream request failed")
-                .with_detail(truncated)
+                .with_detail(format!("upstream returned {}", status.as_u16()))
                 .into_response(),
         );
     }
@@ -193,52 +261,41 @@ pub(crate) async fn proxy_non_streamed(
     let body_size = bytes.len();
     let body = upstream.transform_response(&bytes, model_name);
     let usage = parse_usage(&body);
-    Ok(((StatusCode::OK, headers, body), usage, ttfb, body_size))
+    Ok((
+        (status, headers, body),
+        usage,
+        ttfb,
+        body_size,
+        upstream_id,
+        status.as_u16(),
+    ))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `event` is the record the caller has already assembled: every field the
+/// stream logs comes from the request, so passing them one by one meant a
+/// thirteen-argument signature nobody could check at the call site.
 pub(crate) async fn proxy_streamed(
     state: AppState,
     client: reqwest::Client,
     request: Request,
     upstream: Arc<dyn UpstreamProvider>,
-    provider_name: String,
-    model_name: String,
-    api_key: ApiKeyContext,
     start: Instant,
-    endpoint: String,
-    upstream_model: String,
-    provider_type: String,
-    client_ip: Option<String>,
-    prompt_tokens: Option<i64>,
-    request_id: RequestId,
+    event: ProxyEvent,
 ) -> Result<Response, (StatusCode, Json<AitError>)> {
     let log_manager = state.log_manager.clone();
-    let model_name_for_transform = model_name.clone();
-    let base_event = ProxyEvent {
+    let model_name_for_transform = event.model_name.clone();
+    let mut base_event = ProxyEvent {
         // Owned by SseTransformStream in the success path — it writes the log
         // on stream completion via Drop.  The guard below holds a clone for
         // error coverage (before the stream is set up); it is suppressed once
         // execution succeeds so only the stream writes the final record.
-        timestamp: Utc::now(),
-        request_id: request_id.0,
-        api_key_name: api_key.name.clone(),
-        model_name,
-        provider_name,
-        prompt_tokens,
-        completion_tokens: None,
-        total_tokens: None,
-        cached_tokens: None,
-        latency_ms: 0,
+        //
+        // Streaming is the only thing that changes here: a streamed response
+        // has no status until the last event, and the two are the caller's to
+        // fill in for the non-streamed path.
         status: "200".to_string(),
-        endpoint,
         is_streaming: true,
-        time_to_first_token_ms: None,
-        upstream_model,
-        provider_type,
-        response_body_size: None,
-        error_message: None,
-        client_ip,
+        ..event
     };
 
     // Clone: covers execute / redirect / non-2xx errors before the stream
@@ -257,8 +314,12 @@ pub(crate) async fn proxy_streamed(
     let response = match tokio::time::timeout(timeout, client.execute(request)).await {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => {
-            tracing::warn!("Failed to connect to provider: {}", e);
-            guard.event.error_message = Some(e.to_string());
+            tracing::warn!(
+                "Failed to connect to provider: {}",
+                truncate_detail(&e.to_string())
+            );
+            trace!("Streamed connect error: {}", e);
+            guard.event.error_message = Some("upstream connection failed".to_string());
             guard.finalize(&UsageTokens::default(), "502");
             return Err(AitError::upstream_error(502, "upstream request failed").into_response());
         }
@@ -278,6 +339,9 @@ pub(crate) async fn proxy_streamed(
     );
 
     let status = response.status();
+    let upstream_id = upstream_request_id_header(response.headers());
+    // The guard covers the error paths below; the stream gets it on success.
+    guard.event.upstream_request_id = upstream_id.clone();
 
     if status.is_redirection() {
         guard.event.error_message = Some(format!("upstream returned redirect {}", status));
@@ -290,14 +354,10 @@ pub(crate) async fn proxy_streamed(
             .await
             .map_err(|_| AitError::upstream_error(408, "upstream read timeout").into_response())?
             .unwrap_or_default();
-        warn!("[proxy] upstream error {}: {}", status, body);
-        let truncated = if body.len() > 512 {
-            let end = body.floor_char_boundary(512);
-            format!("{}...", &body[..end])
-        } else {
-            body
-        };
-        guard.event.error_message = Some(truncated);
+        let truncated = truncate_detail(&body);
+        warn!("[proxy] upstream error {}: {}", status, truncated);
+        trace!("[proxy] upstream error {} body: {}", status, body);
+        guard.event.error_message = Some(format!("upstream returned {}", status.as_u16()));
         guard.finalize(&UsageTokens::default(), &status.as_u16().to_string());
         return Err(AitError::upstream_error(
             status.as_u16(),
@@ -321,7 +381,9 @@ pub(crate) async fn proxy_streamed(
 
     let raw_stream = response.bytes_stream().map(|result| {
         result.map_err(|e| {
-            warn!("Stream error: {}", e);
+            let detail = truncate_detail(&e.to_string());
+            warn!("Stream error: {}", detail);
+            trace!("Stream error: {}", e);
             std::io::Error::other(e)
         })
     });
@@ -338,6 +400,7 @@ pub(crate) async fn proxy_streamed(
         bytes => bytes as usize,
     };
 
+    base_event.upstream_request_id = upstream_id;
     let sse_stream = SseTransformStream {
         inner: raw_stream,
         buf: bytes::BytesMut::new(),
@@ -368,6 +431,17 @@ pub(crate) async fn proxy_streamed(
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, StatusCode};
+
+    #[test]
+    fn body_read_error_keeps_transport_and_size_failures_apart() {
+        let (status, err) = body_read_error_response(BodyReadError::Transport);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(err.0.message.contains("interrupted"));
+
+        let (status, err) = body_read_error_response(BodyReadError::TooLarge);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(err.0.message.contains("too large"));
+    }
 
     #[test]
     fn collect_x_headers_filters_x_and_retry_after() {
