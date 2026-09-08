@@ -1,6 +1,6 @@
 use config::{Config, ConfigError, Environment, File, FileFormat};
-use serde::Deserialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 /// A trusted reverse proxy: an exact address or a CIDR block.
@@ -12,6 +12,19 @@ use std::net::IpAddr;
 pub enum TrustedProxy {
     Ip(IpAddr),
     Cidr(IpAddr, u8),
+}
+
+/// Only ever needed to enumerate the setting paths a config knows, not to
+/// round-trip one, so this writes the same `addr` / `addr/prefix` form
+/// [`TrustedProxy::parse`] reads. Kept manual so the derived `Deserialize`
+/// side - which is what actually matters - is left untouched.
+impl serde::Serialize for TrustedProxy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            TrustedProxy::Ip(ip) => serializer.serialize_str(&ip.to_string()),
+            TrustedProxy::Cidr(ip, len) => serializer.serialize_str(&format!("{ip}/{len}")),
+        }
+    }
 }
 
 impl TrustedProxy {
@@ -66,7 +79,7 @@ impl<'de> Deserialize<'de> for TrustedProxy {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ConfigApp {
     pub server: ServerConfig,
     pub auth: AuthConfig,
@@ -76,7 +89,7 @@ pub struct ConfigApp {
     pub security: SecurityConfig,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -95,12 +108,12 @@ pub struct ServerConfig {
     pub trusted_proxy_hops: usize,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct AuthConfig {
     pub enabled: bool,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct DatabaseConfig {
     pub path: String,
     /// Read-only connections opened alongside the single writer. WAL lets them
@@ -111,7 +124,7 @@ pub struct DatabaseConfig {
     pub reader_pool_size: usize,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct LogConfig {
     pub path: String,
     pub retention_days: u64,
@@ -150,7 +163,7 @@ pub struct LogConfig {
     pub loki: LokiConfig,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct LokiConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -203,7 +216,7 @@ fn default_loki_timeout() -> u64 {
     5
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ProxyConfig {
     pub timeout_secs: u64,
     pub stream: bool,
@@ -219,9 +232,16 @@ pub struct ProxyConfig {
     /// reports usage: tokens ~= request body bytes / divisor. Larger values
     /// estimate fewer tokens. Must be 1-5; 0 would panic on division.
     pub prompt_token_divisor: u64,
+    /// Upstream response headers relayed to the client.
+    ///
+    /// A trailing `*` makes an entry a prefix, so `["x-ratelimit-*"]` covers
+    /// every variant a vendor ships and `["*"]` relays all of them. An empty
+    /// list falls back to a short default set - see
+    /// [`ForwardedHeaders`](crate::app::ForwardedHeaders).
+    pub forward_response_headers: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct DlpConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -234,7 +254,7 @@ pub struct DlpConfig {
     pub scan_numbers: bool,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct SecurityConfig {
     pub ssrf_allowed_cidrs: Vec<String>,
     pub cors_allowed_origins: Vec<String>,
@@ -383,8 +403,12 @@ const RANGES: &[Range] = &[
 /// rejects a shape rather than a magnitude.
 type CrossFieldCheck = fn(&ConfigApp) -> Result<(), String>;
 
-const CROSS_FIELD_CHECKS: &[CrossFieldCheck] =
-    &[check_loki_credentials, check_cors_origins, check_bind_host];
+const CROSS_FIELD_CHECKS: &[CrossFieldCheck] = &[
+    check_loki_credentials,
+    check_cors_origins,
+    check_bind_host,
+    check_forward_response_headers,
+];
 
 fn bounds_message(key: &str, min: u64, max: u64) -> String {
     if max == u64::MAX {
@@ -452,12 +476,192 @@ fn check_bind_host(config: &ConfigApp) -> Result<(), String> {
     Ok(())
 }
 
+/// `"*"` is the pass-through value: it relays every header except the framing
+/// ones Ait has to set itself. Anything else that cannot match - a `*` anywhere
+/// but the end, or an empty name - is a typo that would quietly forward
+/// nothing, so it fails at startup instead.
+/// Prefix every environment override has to carry.
+const ENV_PREFIX: &str = "AIT";
+
+/// Separator between the prefix and the setting path.
+const ENV_PREFIX_SEPARATOR: &str = "_";
+
+/// Separator between the sections of a setting path.
+///
+/// Two underscores rather than one, so the nesting boundary cannot be confused
+/// with the underscores inside a setting's own name. With one separator for
+/// both, `AIT_SERVER_CACHE_MAX_ENTRIES` was read as `server.cache.max.entries`
+/// and silently ignored - only settings whose name is a single word could be
+/// overridden at all.
+const ENV_SEPARATOR: &str = "__";
+
+/// Separator between the elements of a list setting.
+const ENV_LIST_SEPARATOR: &str = ",";
+
+/// Every setting whose type is a list, as the lower-cased dotted path the
+/// environment source builds.
+///
+/// The source has to be told which keys these are: with `try_parsing` on, any
+/// value that is not a bool or a number is split on [`ENV_LIST_SEPARATOR`]
+/// unless the key is named here, which turned every `String` setting into a
+/// one-element array. Adding a list setting means adding it here too - the
+/// [`env_overrides_every_setting_type`] test covers one of each type, so a
+/// missing entry shows up as a startup failure rather than a silent one.
+const LIST_SETTINGS: &[&str] = &[
+    "server.trusted_proxies",
+    "proxy.forward_response_headers",
+    "security.ssrf_allowed_cidrs",
+    "security.cors_allowed_origins",
+    "security.dlp.sensitive_values",
+];
+
+/// The environment source, optionally reading from `overrides` instead of the
+/// process environment.
+fn env_source(overrides: Option<HashMap<String, String>>) -> Environment {
+    // Comma-separated, so list settings are settable too. `try_parsing` is what
+    // makes that possible, and it comes with a trap: a value that parses as
+    // neither bool, i64 nor f64 is split into an array, so without
+    // `list_parse_keys` every String setting failed to deserialize
+    // (`AIT_SERVER__HOST=0.0.0.0` -> "invalid type: sequence, expected a
+    // string"). Naming the list keys is what keeps plain strings intact.
+    let mut source = Environment::with_prefix(ENV_PREFIX)
+        .prefix_separator(ENV_PREFIX_SEPARATOR)
+        .separator(ENV_SEPARATOR)
+        .list_separator(ENV_LIST_SEPARATOR)
+        .try_parsing(true)
+        // An empty value means "not set", not "set to the empty string": the
+        // latter is split into a one-element array and fails to deserialize.
+        .ignore_empty(true);
+    for key in LIST_SETTINGS {
+        source = source.with_list_parse_key(key);
+    }
+    source.source(overrides)
+}
+
+/// The dotted setting path an `AIT_*` variable names, or `None` if the
+/// variable is not one of ours.
+///
+/// Mirrors what [`env_source`] does to the name: lowercase, drop the prefix,
+/// then turn the separator into dots.
+fn env_override_path(name: &str) -> Option<String> {
+    let prefix = format!("{}{}", ENV_PREFIX.to_lowercase(), ENV_PREFIX_SEPARATOR);
+    let key = name.to_lowercase();
+    let rest = key.strip_prefix(&prefix)?;
+    Some(rest.replace(ENV_SEPARATOR, "."))
+}
+
+/// Every setting path `app` knows, as `server.port` style dotted keys.
+///
+/// Derived from the value itself rather than from a hand-maintained list, so it
+/// cannot drift from the structs.
+///
+/// This serializes the whole config, `log.loki.basic_auth_password` included.
+/// The result is paths and nothing else, but the intermediate value is not:
+/// never log it, return it in a response, or put it anywhere else a secret
+/// should not reach.
+fn setting_paths(app: &ConfigApp) -> HashSet<String> {
+    let mut paths = HashSet::new();
+    let Ok(value) = serde_json::to_value(app) else {
+        return paths;
+    };
+    collect_paths(String::new(), &value, &mut paths);
+    paths
+}
+
+fn collect_paths(prefix: String, value: &serde_json::Value, out: &mut HashSet<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                collect_paths(path, child, out);
+            }
+        }
+        // Arrays are leaves: their elements are values, not settings.
+        _ => {
+            if !prefix.is_empty() {
+                out.insert(prefix);
+            }
+        }
+    }
+}
+
+/// Warn about `AIT_*` variables that will never reach a setting.
+///
+/// The double underscore is easy to get wrong, and the single-underscore form
+/// was the previous syntax, so a deployment left on the old names would
+/// otherwise start with the file's values while looking configured.
+pub(crate) fn warn_unused_env_overrides(app: &ConfigApp) {
+    let known = setting_paths(app);
+    // `vars_os`, not `vars`: the latter panics on any environment entry that is
+    // not valid Unicode, so an unrelated variable in the container image would
+    // keep the process from starting. Lossy conversion is fine here - the name
+    // only has to be recognizable in a warning, and a name that is not ASCII
+    // cannot name a setting anyway.
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        let Some(path) = env_override_path(&name) else {
+            continue;
+        };
+        if !known.contains(&path) {
+            tracing::warn!(
+                "environment variable {name} matches no setting; use \
+                 {ENV_PREFIX}_<SECTION>{ENV_SEPARATOR}<KEY>, e.g. {ENV_PREFIX}_SERVER{ENV_SEPARATOR}PORT"
+            );
+        }
+    }
+}
+
+fn check_forward_response_headers(config: &ConfigApp) -> Result<(), String> {
+    for entry in &config.proxy.forward_response_headers {
+        if entry == "*" {
+            continue;
+        }
+        if entry.contains('*') && !entry.ends_with('*') {
+            return Err(format!(
+                "proxy.forward_response_headers entry '{entry}' has a '*' that is not at the \
+                 end; it is only a trailing wildcard, as in 'x-ratelimit-*'"
+            ));
+        }
+        let name = entry.trim_end_matches('*');
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(format!(
+                "proxy.forward_response_headers entry '{entry}' is not a header name; use a \
+                 lowercase name such as 'x-request-id' or a prefix such as 'x-ratelimit-*'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl ConfigApp {
     /// Load configuration. `config_path` specifies the config file path (without extension),
     /// defaults to `config/ait` when `None`.
     pub fn new(config_path: Option<&str>) -> Result<Self, ConfigError> {
-        let config_file = config_path.unwrap_or("config/ait");
+        Self::build(config_path, None)
+    }
 
+    /// Build with `overrides` in place of the process environment.
+    ///
+    /// Tests cannot set real environment variables: they are process-wide, so a
+    /// test that set one would race every other test building a config.
+    #[cfg(test)]
+    fn with_env(overrides: HashMap<String, String>) -> Result<Self, ConfigError> {
+        Self::build(None, Some(overrides))
+    }
+
+    fn build(
+        config_path: Option<&str>,
+        env: Option<HashMap<String, String>>,
+    ) -> Result<Self, ConfigError> {
+        let config_file = config_path.unwrap_or("config/ait");
         let app: Self = Config::builder()
             .set_default("server.host", "127.0.0.1")?
             .set_default("server.port", 8000u16)?
@@ -493,6 +697,10 @@ impl ConfigApp {
             .set_default("proxy.max_response_body_bytes", 8u64 * 1024 * 1024)?
             .set_default("proxy.max_request_body_bytes", 8u64 * 1024 * 1024)?
             .set_default("proxy.prompt_token_divisor", 3u64)?
+            .set_default(
+                "proxy.forward_response_headers",
+                vec!["retry-after", "x-request-id", "x-ratelimit-*"],
+            )?
             .set_default("security.ssrf_allowed_cidrs", Vec::<String>::new())?
             .set_default("security.cors_allowed_origins", Vec::<String>::new())?
             .set_default("security.cors_allow_credentials", false)?
@@ -500,7 +708,7 @@ impl ConfigApp {
             .set_default("security.dlp.sensitive_values", Vec::<String>::new())?
             .set_default("security.dlp.scan_numbers", false)?
             .add_source(File::new(config_file, FileFormat::Toml).required(false))
-            .add_source(Environment::with_prefix("AIT").separator("_"))
+            .add_source(env_source(env))
             .build()?
             .try_deserialize()?;
 
@@ -975,6 +1183,198 @@ cors_allow_credentials = true
             vec!["https://app.example.com"]
         );
         assert!(config.security.cors_allow_credentials);
+    }
+
+    fn env(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// One row of [`env_overrides_every_setting_type`].
+    struct EnvCase {
+        name: &'static str,
+        value: &'static str,
+        read: fn(&ConfigApp) -> String,
+    }
+
+    #[test]
+    fn env_overrides_every_setting_type() {
+        // One row per type the env source has to produce. The String row is the
+        // one that was missing before: with `try_parsing` on and no
+        // `list_parse_keys`, a value that is not a number or a bool was split
+        // into an array, so every String setting failed to deserialize.
+        const CASES: &[EnvCase] = &[
+            EnvCase {
+                name: "AIT_SERVER__HOST",
+                value: "0.0.0.0",
+                read: |c| c.server.host.clone(),
+            },
+            EnvCase {
+                name: "AIT_SERVER__PORT",
+                value: "9000",
+                read: |c| c.server.port.to_string(),
+            },
+            EnvCase {
+                name: "AIT_PROXY__STREAM",
+                value: "false",
+                read: |c| c.proxy.stream.to_string(),
+            },
+            EnvCase {
+                name: "AIT_SECURITY__CORS_ALLOWED_ORIGINS",
+                value: "https://a.example.com,https://b.example.com",
+                read: |c| c.security.cors_allowed_origins.join(","),
+            },
+        ];
+        for case in CASES {
+            let config = ConfigApp::with_env(env(&[(case.name, case.value)])).unwrap();
+            assert_eq!(
+                (case.read)(&config),
+                case.value,
+                "{} did not take effect",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_env_value_means_unset() {
+        // `AIT_SERVER__PORT=` in a container spec is common; it must not fail
+        // startup, which is what splitting it into `[""]` would do.
+        let config = ConfigApp::with_env(env(&[("AIT_SERVER__PORT", "")])).unwrap();
+        assert_eq!(config.server.port, 8000);
+    }
+
+    #[test]
+    fn env_overrides_a_setting_whose_name_has_underscores() {
+        // The reason for the double separator: with one, this was read as
+        // `server.cache.max.entries` and silently ignored.
+        let config = ConfigApp::with_env(env(&[("AIT_SERVER__CACHE_MAX_ENTRIES", "77")])).unwrap();
+        assert_eq!(config.server.cache_max_entries, 77);
+    }
+
+    #[test]
+    fn env_overrides_a_nested_leaf() {
+        let config = ConfigApp::with_env(env(&[("AIT_SECURITY__DLP__ENABLED", "true")])).unwrap();
+        assert!(config.security.dlp.enabled);
+    }
+
+    #[test]
+    fn env_overrides_a_list_setting() {
+        let config = ConfigApp::with_env(env(&[(
+            "AIT_SECURITY__CORS_ALLOWED_ORIGINS",
+            "https://a.example.com,https://b.example.com",
+        )]))
+        .unwrap();
+        assert_eq!(
+            config.security.cors_allowed_origins,
+            vec!["https://a.example.com", "https://b.example.com"]
+        );
+    }
+
+    #[test]
+    fn env_override_is_ignored_with_a_single_underscore() {
+        // The pre-v0.2.2 spelling. It no longer matches a setting - the point
+        // of the startup warning, which names the variables it finds.
+        let config = ConfigApp::with_env(env(&[("AIT_SERVER_PORT", "9999")])).unwrap();
+        assert_eq!(config.server.port, 8000);
+        assert_eq!(
+            env_override_path("AIT_SERVER_PORT").as_deref(),
+            Some("server_port")
+        );
+    }
+
+    #[test]
+    fn env_override_path_mirrors_the_source() {
+        // Not ours: no prefix.
+        assert_eq!(env_override_path("HOME"), None);
+        // Ours, even when it names nothing: that is exactly what the startup
+        // warning reports.
+        assert_eq!(env_override_path("AIT_HOME").as_deref(), Some("home"));
+        assert_eq!(
+            env_override_path("AIT_SERVER__PORT").as_deref(),
+            Some("server.port")
+        );
+        assert_eq!(
+            env_override_path("ait_proxy__max_response_body_bytes").as_deref(),
+            Some("proxy.max_response_body_bytes")
+        );
+    }
+
+    #[test]
+    fn unused_env_overrides_are_detected() {
+        let app = ConfigApp::new(None).unwrap();
+        let known = setting_paths(&app);
+        assert!(known.contains("server.port"));
+        assert!(known.contains("server.cache_max_entries"));
+        assert!(known.contains("security.dlp.enabled"));
+        assert!(known.contains("proxy.forward_response_headers"));
+
+        let named: Vec<String> = env(&[
+            ("AIT_SERVER__PORT", "1"),
+            ("AIT_SERVER_PORT", "1"),
+            ("AIT_SERVER__NOSUCH", "1"),
+        ])
+        .keys()
+        .filter(|name| env_override_path(name).is_some_and(|path| !known.contains(&path)))
+        .cloned()
+        .collect();
+        assert_eq!(named, vec!["AIT_SERVER_PORT", "AIT_SERVER__NOSUCH"]);
+    }
+
+    #[test]
+    fn forward_response_headers_accepts_names_prefixes_and_wildcard() {
+        for good in ["x-request-id", "x-ratelimit-*", "retry-after", "*"] {
+            let (_dir, path) = write_toml(&format!(
+                r#"
+[proxy]
+forward_response_headers = ["{good}"]
+"#
+            ));
+            ConfigApp::new(Some(&path))
+                .unwrap_or_else(|e| panic!("'{good}' must be accepted: {e}"));
+        }
+    }
+
+    #[test]
+    fn forward_response_headers_rejects_misplaced_wildcard_and_empty_entry() {
+        // All typos that would silently forward nothing, so they fail at
+        // startup rather than quietly dropping a header.
+        for bad in ["", "x-*ratelimit", "*x"] {
+            let (_dir, path) = write_toml(&format!(
+                r#"
+[proxy]
+forward_response_headers = ["{bad}"]
+"#
+            ));
+            let err = ConfigApp::new(Some(&path)).unwrap_err();
+            assert!(
+                err.to_string().contains("forward_response_headers"),
+                "'{bad}' must be rejected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn forward_response_headers_defaults_to_the_built_in_set() {
+        // Leaving the key out yields the built-ins. An explicit `[]` is a
+        // different thing - it relays nothing - so it must survive the
+        // round trip rather than be folded back into the default.
+        let config = ConfigApp::new(Some("config/ait.toml.example")).unwrap();
+        assert_eq!(
+            config.proxy.forward_response_headers,
+            vec!["retry-after", "x-request-id", "x-ratelimit-*"]
+        );
+
+        let (_dir, path) = write_toml(
+            r#"
+[proxy]
+forward_response_headers = []
+"#,
+        );
+        let config = ConfigApp::new(Some(&path)).unwrap();
+        assert!(config.proxy.forward_response_headers.is_empty());
     }
 
     #[test]

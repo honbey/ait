@@ -488,9 +488,10 @@ mod tests {
     use crate::db::{ApiKeyContext, RequestId};
     use crate::test_utils::{
         create_test_provider, create_test_state, create_test_state_dlp,
-        create_test_state_fast_logs, mock_upstream_hanging, mock_upstream_redirect,
-        mock_upstream_server, mock_upstream_sse_server, mock_upstream_sse_silent,
-        mock_upstream_truncated_body, seed_provider_and_model, send_request, test_router,
+        create_test_state_fast_logs, mock_upstream_endless_error, mock_upstream_hanging,
+        mock_upstream_redirect, mock_upstream_server, mock_upstream_sse_server,
+        mock_upstream_sse_silent, mock_upstream_truncated_body, seed_provider_and_model,
+        send_request, test_router,
     };
     use axum::Extension;
     use axum::http::Method;
@@ -1148,6 +1149,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_upstream_error_body_is_capped() {
+        // The error branch of the streaming path read the body with
+        // `response.text()`, which has no size cap: an upstream that answered
+        // an error with a body that never ended was read in full.
+        let (mut state, _dir) = create_test_state();
+        Arc::make_mut(&mut state.config)
+            .proxy
+            .max_response_body_bytes = 64 * 1024;
+        // Short, so an uncapped read is visible as a timeout rather than as a
+        // test that hangs for the default 300s.
+        Arc::make_mut(&mut state.config).proxy.timeout_secs = 2;
+        let base_url = mock_upstream_endless_error(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            &"x".repeat(64 * 1024),
+        );
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            &base_url,
+            "test-model",
+        );
+        let router = test_router(state);
+
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "test-model",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        )
+        .await;
+
+        // The upstream's own status, not the 408 an uncapped read ends on -
+        // the body never ends, so an uncapped read can only come back through
+        // the deadline. Asserting on elapsed time instead would race the
+        // timeout on a loaded runner rather than fail cleanly.
+        assert_eq!(resp.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn stream_disabled_overrides_the_client_stream_flag() {
+        // With `proxy.stream` off the client's `"stream": true` has to be
+        // overridden: left alone, the upstream streams while this side reads a
+        // single JSON body and returns SSE under an `application/json` type.
+        let (mut state, _dir) = create_test_state();
+        Arc::make_mut(&mut state.config).proxy.stream = false;
+        let (base_url, captured) = mock_upstream_server(
+            serde_json::json!({"id": "chatcmpl-1", "choices": []}),
+            axum::http::StatusCode::OK,
+        );
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            &base_url,
+            "test-model",
+        );
+        let router = test_router(state);
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "test-model",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        )
+        .await;
+        assert_eq!(resp.status, axum::http::StatusCode::OK);
+
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent[0].body["stream"], serde_json::Value::Bool(false));
+        assert!(
+            sent[0].body.get("stream_options").is_none(),
+            "a non-streamed request must not ask for usage in the stream"
+        );
+    }
+
+    #[tokio::test]
     async fn proxy_streamed_happy_path() {
         let (state, _dir) = create_test_state();
         let base_url = mock_upstream_sse_server(vec![
@@ -1266,6 +1352,82 @@ mod tests {
         assert_eq!(resp.json["status"], "ok");
         assert!(resp.json.get("version").is_some());
         assert!(resp.json.get("uptime_secs").is_some());
+    }
+
+    #[tokio::test]
+    async fn oversized_request_body_is_rejected_with_413() {
+        // `DefaultBodyLimit` sits above the handler on /v1, so an oversized body
+        // is answered 413 without reaching `proxy_request` - the 400 branch
+        // there is only reachable when the handler is called directly. Nothing
+        // pinned this status code down before.
+        let (mut state, _dir) = create_test_state();
+        Arc::make_mut(&mut state.config)
+            .proxy
+            .max_request_body_bytes = 64;
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+            "test-model",
+        );
+        let router = test_router(state);
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "x".repeat(256)}],
+            })),
+        )
+        .await;
+        assert_eq!(resp.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn oversized_upstream_response_returns_502_not_400() {
+        // The config example used to promise 400; an over-cap response body is a
+        // gateway failure and is answered 502.
+        let (mut state, _dir) = create_test_state();
+        Arc::make_mut(&mut state.config)
+            .proxy
+            .max_response_body_bytes = 128;
+        let (base_url, _captured) = mock_upstream_server(
+            serde_json::json!({
+                "id": "chatcmpl-1",
+                "choices": [],
+                "pad": "x".repeat(1024),
+            }),
+            axum::http::StatusCode::OK,
+        );
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            &base_url,
+            "test-model",
+        );
+        let router = test_router(state);
+        let resp = send_request(
+            &router,
+            Method::POST,
+            "/v1/chat/completions",
+            Some(&raw_key),
+            Some(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            })),
+        )
+        .await;
+        assert_eq!(resp.status, axum::http::StatusCode::BAD_GATEWAY);
+        assert!(
+            resp.json["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("too large"),
+            "unexpected message: {}",
+            resp.json["message"]
+        );
     }
 
     #[tokio::test]

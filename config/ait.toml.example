@@ -83,16 +83,25 @@ sse_idle_timeout_secs = 60
 # 流式响应总时长上限（秒）：防止上游每隔一段时间发送一个字节
 # 无限维持连接；0 表示不限制
 sse_max_duration_secs = 1800
-# 是否支持流失传输
+# 是否支持流式传输
 stream = true
-# 响应体大小上限（字节），超出直接返回 400
+# 响应体大小上限（字节），超出返回 502
 max_response_body_bytes = 8388608
-# 请求体大小上限（字节），超出直接返回 400
+# 请求体大小上限（字节），超出返回 413（由 axum 的 body limit 直接拒绝，
+# 不会进入 handler）
 max_request_body_bytes = 8388608
 # prompt token 估算除数（1-5）：上游未返回用量（连接中断等场景）时，
 # 估算 prompt tokens = 请求体字节数 / 该值。
 # 请求体含 JSON 结构与字段名，默认 3 偏向高估；可按实际用量调整以减小误差
 prompt_token_divisor = 3
+# 透传给客户端的上游响应头白名单。支持尾部通配："x-ratelimit-*" 匹配
+# 该前缀的全部变体。
+# 不配这一项（保持注释）时默认 ["retry-after", "x-request-id", "x-ratelimit-*"]；
+# 显式写 [] 表示一个都不转发；["*"] 全放行。
+# 无论怎么配都不透传的：分帧头（content-length / transfer-encoding /
+# connection 等）—— Ait 会重新序列化 body，上游的长度不再匹配，透传会截断
+# 响应或让客户端挂住；以及 content-type、authorization、set-cookie。
+# forward_response_headers = []
 
 [security]
 # 允许的跨域来源域名，空列表则拒绝所有跨域请求（同源部署不需要配置）

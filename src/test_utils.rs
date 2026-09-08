@@ -38,8 +38,20 @@ pub fn test_provider_core() -> crate::providers::ProviderCore {
             ProviderType::OpenAICompat,
             "http://127.0.0.1:1",
         ),
-        reqwest::Client::new(),
+        shared_test_client(),
     )
+}
+
+/// The HTTP client every test provider shares.
+///
+/// `reqwest::Client::new()` loads the system root store, which costs tens of
+/// milliseconds. Stress tests build a provider per iteration, so a fresh
+/// client each time spent the whole deadlock budget building clients instead
+/// of racing the caches - a timeout on CI rather than a deadlock. Production
+/// shares one client too.
+fn shared_test_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new).clone()
 }
 
 pub fn create_test_provider(id: &str, provider_type: ProviderType, base_url: &str) -> Provider {
@@ -136,6 +148,7 @@ pub(crate) fn test_config(db_path: &str, log_path: &str) -> ConfigApp {
             max_response_body_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 8 * 1024 * 1024,
             prompt_token_divisor: 3,
+            forward_response_headers: vec![],
         },
         security: SecurityConfig {
             ssrf_allowed_cidrs: vec!["127.0.0.1/8".to_string()],
@@ -193,6 +206,7 @@ fn build_state(config: ConfigApp, dir: TempDir) -> (AppState, TempDir) {
         pinned_clients: Arc::new(DashMap::new()),
         key_revision: Arc::new(AtomicU64::new(0)),
         dlp: Arc::new(dlp),
+        forwarded_headers: Arc::new(crate::app::ForwardedHeaders::default()),
     };
     (state, dir)
 }
@@ -617,6 +631,53 @@ pub fn mock_upstream_truncated_body() -> String {
                 let _ = socket.write_all(br#"{"choices":[{"#).await;
                 let _ = socket.flush().await;
                 let _ = socket.shutdown().await;
+            }
+        });
+    });
+
+    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+}
+
+/// Start a mock upstream that answers `status` and then streams `chunk` forever
+/// without ever ending the body.
+///
+/// Exercises the size cap on a response body: an uncapped read waits for the
+/// response deadline instead of stopping when the cap is reached, which shows
+/// up as a 408 where the upstream's own status should have been returned.
+pub fn mock_upstream_endless_error(status: StatusCode, chunk: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let chunk = chunk.as_bytes().to_vec();
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
+
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let chunk = chunk.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 8192];
+                    let _ = socket.read(&mut request).await;
+                    let head = format!(
+                        "HTTP/1.1 {} {}\r\ncontent-type: text/plain\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("Error")
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Until the client goes away: the read side has to be the
+                    // one that stops, which is exactly what the cap decides.
+                    while socket.write_all(&chunk).await.is_ok() {}
+                    let _ = socket.shutdown().await;
+                });
             }
         });
     });

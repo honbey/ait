@@ -90,6 +90,9 @@ fn main() {
 
 async fn run(config: config::ConfigApp) {
     init_logging(&config.log);
+    // After `init_logging` on purpose: the config is parsed in `main`, before a
+    // tracing subscriber exists, so a warning emitted there is lost.
+    config::warn_unused_env_overrides(&config);
 
     let state = match app::AppState::new(config.clone(), BLOCKING_THREADS) {
         Ok(s) => s,

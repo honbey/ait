@@ -1,6 +1,9 @@
 use std::net::IpAddr;
 
-use axum::{Json, http::StatusCode};
+use axum::{
+    Json,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+};
 
 use crate::config::ConfigApp;
 use crate::db::Database;
@@ -26,6 +29,121 @@ type ProviderCacheEntry = (Arc<dyn UpstreamProvider>, Instant);
 /// timestamp on its own; the caches that go through it expose theirs here.
 pub(crate) trait TimestampedEntry {
     fn inserted_at(&self) -> Instant;
+}
+
+/// Relayed when `proxy.forward_response_headers` is left empty.
+///
+/// What the client can act on: the correlation id and the rate-limit counters,
+/// plus `retry-after` because upstreams set it on 429s.
+const DEFAULT_FORWARDED_HEADERS: &[&str] = &["retry-after", "x-request-id", "x-ratelimit-*"];
+
+/// Never relayed, whatever is configured - not even by `["*"]`.
+///
+/// These are Ait's to set because Ait builds the response it sends. Three
+/// groups:
+///
+/// - The connection-specific headers an intermediary has to strip (RFC 9110
+///   §7.6.1 defines the `Connection` mechanism that designates them) and the
+///   body framing: hyper writes these itself, and `transform_response`
+///   re-serializes the body, so the upstream's `content-length` describes bytes
+///   the client will never receive. Relaying either truncates the response or
+///   hangs the client.
+/// - `content-type`: the proxy sets it per path (JSON or `text/event-stream`)
+///   and an upstream value would override that.
+/// - `authorization` and `set-cookie`: the request carried the provider's
+///   credential, and a `set-cookie` from upstream would be written against
+///   Ait's own origin - the one the console and any SSO cookie in front of it
+///   live on.
+const NEVER_FORWARDED_HEADERS: &[&str] = &[
+    "authorization",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "set-cookie",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Upstream response headers relayed to the client.
+///
+/// An upstream answers a request Ait authenticated with the provider's own key,
+/// and nothing it says about itself is owed to the client: `x-envoy-*` and
+/// `x-amz-*` leak internal topology and versions, and a response-shaping header
+/// such as `x-content-type-options` would change how the client's browser reads
+/// what Ait served. So the default is a short list, and
+/// `proxy.forward_response_headers` widens it.
+///
+/// Parsed once at startup: the alternative is a string comparison per header
+/// per response, and this is on the completion hot path.
+#[derive(Clone, Debug)]
+pub struct ForwardedHeaders {
+    exact: Vec<String>,
+    prefixes: Vec<String>,
+}
+
+impl ForwardedHeaders {
+    /// Parse the configured list.
+    ///
+    /// A trailing `*` makes an entry a prefix, so `["*"]` relays every header
+    /// except [`NEVER_FORWARDED_HEADERS`]. `[]` is not the same as leaving the
+    /// key out: it is an explicit "relay nothing". Anything unmatched stays
+    /// Ait's own header.
+    pub fn new(configured: &[String]) -> Self {
+        let mut exact = Vec::new();
+        let mut prefixes = Vec::new();
+        for entry in configured {
+            let entry = entry.to_ascii_lowercase();
+            match entry.strip_suffix('*') {
+                // `"*"` leaves an empty prefix, which matches every name.
+                Some(prefix) => prefixes.push(prefix.to_string()),
+                None => exact.push(entry),
+            }
+        }
+        Self { exact, prefixes }
+    }
+
+    pub(crate) fn allows(&self, name: &HeaderName) -> bool {
+        // `HeaderName` is normalized to lowercase, so `as_str` can be matched
+        // directly.
+        let name = name.as_str();
+        if NEVER_FORWARDED_HEADERS.contains(&name) {
+            return false;
+        }
+        self.exact.iter().any(|e| e == name) || self.prefixes.iter().any(|p| name.starts_with(p))
+    }
+}
+
+impl Default for ForwardedHeaders {
+    /// What leaving `proxy.forward_response_headers` out of the config yields.
+    ///
+    /// `ConfigApp` defaults the key to these same values, so both routes agree;
+    /// an explicit `[]` is a different thing and goes through [`Self::new`].
+    fn default() -> Self {
+        Self::new(
+            &DEFAULT_FORWARDED_HEADERS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+/// The relayed headers from an upstream response.
+pub(crate) fn collect_forwarded_headers(
+    forwarded: &ForwardedHeaders,
+    headers: &HeaderMap,
+) -> Vec<(HeaderName, HeaderValue)> {
+    headers
+        .iter()
+        .filter(|(name, _)| forwarded.allows(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 impl TimestampedEntry for Instant {
@@ -273,6 +391,12 @@ pub struct AppState {
     /// `AhoCorasick` automaton whose deep copy per request would dwarf every
     /// other field combined.
     pub dlp: Arc<DlpScanner>,
+    /// Which upstream response headers reach the client; see
+    /// [`ForwardedHeaders`].
+    ///
+    /// `Arc` for the same reason as `config`: `AppState` is cloned up to four
+    /// times per proxy request, and this owns two `Vec`s.
+    pub forwarded_headers: Arc<ForwardedHeaders>,
 }
 
 impl AppState {
@@ -362,6 +486,9 @@ impl AppState {
             Arc::new(DashMap::new());
         let model_list_cache = Arc::new(std::sync::Mutex::new(None));
         let dlp = DlpScanner::new(&config.security.dlp).map_err(AppInitError::Dlp)?;
+        let forwarded_headers = Arc::new(ForwardedHeaders::new(
+            &config.proxy.forward_response_headers,
+        ));
         spawn_caches_cleanup(
             CacheSet {
                 api_key: api_key_cache.clone(),
@@ -398,6 +525,7 @@ impl AppState {
             pinned_clients,
             key_revision: Arc::new(AtomicU64::new(0)),
             dlp: Arc::new(dlp),
+            forwarded_headers,
         })
     }
 }
@@ -648,6 +776,127 @@ mod tests {
         assert!(start.elapsed() < GATE_ACQUIRE_TIMEOUT + Duration::from_secs(1));
 
         drop(held);
+    }
+
+    #[test]
+    fn forwarded_headers_default_is_the_built_in_set() {
+        // What leaving the config key out yields - `ConfigApp` defaults it to
+        // the same three names, so both routes agree.
+        let forwarded = ForwardedHeaders::default();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "abc".parse().unwrap());
+        headers.insert("x-ratelimit-remaining-tokens", "9".parse().unwrap());
+        headers.insert("retry-after", "60".parse().unwrap());
+        headers.insert("content-type", "application/json".parse().unwrap());
+        headers.insert("x-envoy-upstream", "internal".parse().unwrap());
+
+        let names = forwarded_names(&forwarded, &headers);
+        assert_eq!(
+            names,
+            vec![
+                "retry-after",
+                "x-ratelimit-remaining-tokens",
+                "x-request-id"
+            ]
+        );
+    }
+
+    #[test]
+    fn forwarded_headers_wildcard_relays_everything_but_the_never_list() {
+        // `["*"]` is the pass-through setting: the upstream's response reaches
+        // the client as it was sent, vendor and credential headers included.
+        // Only the headers Ait has to set itself are withheld.
+        let forwarded = ForwardedHeaders::new(&["*".to_string()]);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-envoy-upstream", "internal".parse().unwrap());
+        headers.insert("x-api-key", "sk-upstream".parse().unwrap());
+        headers.insert("x-amz-request-id", "abc".parse().unwrap());
+        // Withheld: framing, the content type, and the two that would be
+        // written against Ait's own origin or carry its provider's credential.
+        headers.insert("content-length", "42".parse().unwrap());
+        headers.insert("transfer-encoding", "chunked".parse().unwrap());
+        headers.insert("connection", "keep-alive".parse().unwrap());
+        headers.insert("content-type", "text/plain".parse().unwrap());
+        headers.insert("set-cookie", "session=x".parse().unwrap());
+        headers.insert("authorization", "Bearer sk-upstream".parse().unwrap());
+
+        assert_eq!(
+            forwarded_names(&forwarded, &headers),
+            vec!["x-amz-request-id", "x-api-key", "x-envoy-upstream"]
+        );
+    }
+
+    #[test]
+    fn forwarded_headers_refuse_the_never_list_even_when_named() {
+        // Reachable only by configuring them on purpose. These are withheld
+        // because relaying them breaks the response, not because they leak
+        // anything - `x-api-key` next to them is relayed without complaint.
+        let forwarded = ForwardedHeaders::new(
+            &[
+                "content-length",
+                "content-type",
+                "set-cookie",
+                "authorization",
+                "x-request-id",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("content-length", "42".parse().unwrap());
+        headers.insert("content-type", "text/plain".parse().unwrap());
+        headers.insert("set-cookie", "session=x".parse().unwrap());
+        headers.insert("authorization", "Bearer sk-upstream".parse().unwrap());
+        headers.insert("x-request-id", "abc".parse().unwrap());
+
+        assert_eq!(forwarded_names(&forwarded, &headers), vec!["x-request-id"]);
+    }
+
+    #[test]
+    fn forwarded_headers_explicit_empty_list_relays_nothing() {
+        // `[]` is a decision, not the same as leaving the config key out: the
+        // key defaults to the three built-ins, an explicit empty list to none.
+        let forwarded = ForwardedHeaders::new(&[]);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "abc".parse().unwrap());
+        headers.insert("retry-after", "60".parse().unwrap());
+        assert!(forwarded_names(&forwarded, &headers).is_empty());
+    }
+
+    #[test]
+    fn forwarded_headers_prefix_matches_every_variant() {
+        let forwarded = ForwardedHeaders::new(&["x-ratelimit-*".to_string()]);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-remaining-tokens", "9".parse().unwrap());
+        headers.insert("x-ratelimit-reset-requests", "1s".parse().unwrap());
+        headers.insert("x-request-id", "abc".parse().unwrap());
+
+        let names = forwarded_names(&forwarded, &headers);
+        assert_eq!(
+            names,
+            vec!["x-ratelimit-remaining-tokens", "x-ratelimit-reset-requests"]
+        );
+    }
+
+    #[test]
+    fn forwarded_headers_entries_are_case_insensitive() {
+        // Header names are normalized to lowercase before comparison, so a
+        // configured entry must not have to be.
+        let forwarded = ForwardedHeaders::new(&["X-Request-ID".to_string()]);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "abc".parse().unwrap());
+        assert_eq!(forwarded_names(&forwarded, &headers), vec!["x-request-id"]);
+    }
+
+    /// Sorted names of `headers` that [`ForwardedHeaders`] would relay.
+    fn forwarded_names(forwarded: &ForwardedHeaders, headers: &HeaderMap) -> Vec<String> {
+        let mut names: Vec<String> = collect_forwarded_headers(forwarded, headers)
+            .iter()
+            .map(|(n, _)| n.as_str().to_string())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]

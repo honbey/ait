@@ -2,7 +2,8 @@
 //!
 //! Scans JSON request bodies for configured literal sensitive values and
 //! blocks requests that contain them. Matching is substring-based and
-//! case-sensitive, operating only on JSON string values (not keys).
+//! case-sensitive, operating on JSON string values (not keys), and on number
+//! literals too when `scan_numbers` is enabled.
 //!
 //! All rules feed a single Aho-Corasick automaton, so each string leaf is
 //! scanned in one pass regardless of how many rules are configured.

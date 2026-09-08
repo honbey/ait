@@ -104,13 +104,31 @@ impl ProviderCore {
             body["model"] = serde_json::json!(upstream_model);
         }
 
+        // Written whether streaming is on or off: with `proxy.stream` disabled
+        // the client's own `"stream": true` has to be overridden, or the
+        // upstream streams while this side reads one JSON body and hands the
+        // client an SSE payload under an `application/json` content type.
+        //
+        // Not a silent skip on a non-object body: an array or a scalar would
+        // reach the upstream unchanged, carrying a `model` that was never
+        // remapped and a `stream` flag that was never decided. `proxy_request`
+        // rejects those before this point, so anything arriving here is a new
+        // caller worth failing loudly.
+        let Some(fields) = body.as_object_mut() else {
+            return Err("request body must be a JSON object".to_string());
+        };
+        fields.insert("stream".to_string(), serde_json::Value::Bool(stream));
         if stream {
-            body["stream"] = serde_json::Value::Bool(true);
             // stream_options is a chat.completions-only parameter; the
             // Responses API reports usage in its terminal SSE event.
             if upstream_path != "/responses" {
-                body["stream_options"] = serde_json::json!({"include_usage": true});
+                fields.insert(
+                    "stream_options".to_string(),
+                    serde_json::json!({"include_usage": true}),
+                );
             }
+        } else {
+            fields.remove("stream_options");
         }
 
         let body_bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
@@ -242,17 +260,39 @@ mod tests {
     }
 
     #[test]
-    fn provider_core_finalize_request_non_stream_no_stream_field() {
+    fn provider_core_finalize_request_non_stream_forces_stream_false() {
+        // Not merely absent: with `proxy.stream` off the client's own
+        // `"stream": true` has to be overridden, so the flag is always written.
         let provider =
             create_test_provider("p1", ProviderType::OpenAICompat, "http://127.0.0.1:8080");
         let core = ProviderCore::new(&provider, Client::new());
-        let body = serde_json::json!({"model": "gpt-4", "messages": []});
+        let body = serde_json::json!({"model": "gpt-4", "messages": [], "stream": true});
         let request = core
             .finalize_request(body, false, "gpt-4", "/chat/completions")
             .unwrap();
         let body_bytes = request.body().unwrap().as_bytes().unwrap();
         let body_val: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
-        assert!(body_val.get("stream").is_none());
+        assert_eq!(body_val["stream"], false);
+        assert!(body_val.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn provider_core_finalize_request_rejects_a_non_object_body() {
+        // `proxy_request` rejects these before they get here, but a new caller
+        // must not get a silent pass-through: an array would reach the upstream
+        // with a `model` that was never remapped.
+        let provider =
+            create_test_provider("p1", ProviderType::OpenAICompat, "http://127.0.0.1:8080");
+        let core = ProviderCore::new(&provider, Client::new());
+        for body in [
+            serde_json::json!(["not", "an", "object"]),
+            serde_json::json!("scalar"),
+        ] {
+            let err = core
+                .finalize_request(body, false, "gpt-4", "/chat/completions")
+                .unwrap_err();
+            assert!(err.contains("JSON object"), "unexpected error: {err}");
+        }
     }
 
     #[test]

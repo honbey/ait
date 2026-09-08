@@ -8,14 +8,11 @@
 
 ## 特性
 
-- **多提供商支持** — [llama.cpp](https://llama.app/)、[Ollama](https://ollama.com)、[DeepSeek](https://www.deepseek.com/)、[Zhipu](https://bigmodel.cn/) 等提供了 OpenAI Compatible 接口的
+- **多提供商支持** — 任何提供 OpenAI Compatible 接口的服务都可接入，已内置 Ollama、llama.cpp、DeepSeek、Zhipu 与通用 OpenAI Compatible 类型
 - **Web 管理界面** — 基于 Leptos 0.8 CSR 的 WASM 前端（ECharts 图表）
   - **Admin 管理** — 添加/更新/删除提供商和模型，注意：**Admin API 接口不鉴权**，鉴权完全交由前方反代服务
   - **API Key 管理** — 创建/启用/禁用/删除 API Key
-  - **Docs / About** — 文档中心与关于页面
-  - **骨架屏加载** — 页面切换时显示占位骨架屏，减少布局抖动
-  - **全局 Toast** — 会话过期、操作结果等全局通知
-- **日志审计** — 访问日志（含 `X-Request-Id` 全链路追踪）、代理请求日志（含 Token 用量）、敏感操作审计日志，支持自动清理和统计分析
+- **日志审计** — 访问日志（含 `X-Request-Id` 全链路追踪）、代理请求日志（含 Token 用量）、敏感操作审计日志，支持自动清理和简单的统计分析
 - **敏感信息检测（DLP）** — 请求体敏感字面量匹配（子串、区分大小写），命中即阻断请求
 
 ## 快速开始
@@ -89,6 +86,7 @@ stream = true
 max_response_body_bytes = 8388608
 max_request_body_bytes = 8388608
 prompt_token_divisor = 3
+forward_response_headers = ["retry-after", "x-request-id", "x-ratelimit-*"]
 
 [security]
 cors_allowed_origins = []
@@ -101,12 +99,28 @@ sensitive_values = []
 scan_numbers = false
 ```
 
-**注意**：大部分配置项都可通过 `AIT_<SECTION>_<KEY>` 环境变量覆盖，例如：
+**注意**：所有配置项都可通过环境变量覆盖。变量名格式为 `AIT_<SECTION>__<KEY>`，
+**层级之间是双下划线**（单下划线是前缀和路径之间的分隔）：
 
 ```bash
-export AIT_SERVER_PORT=9000
-export AIT_AUTH_ENABLED=true
+export AIT_SERVER__PORT=9000
+export AIT_AUTH__ENABLED=true
+# 名字里带下划线的键同样可以，双下划线才能区分层级
+export AIT_SERVER__CACHE_MAX_ENTRIES=500
+# 列表用逗号分隔
+export AIT_SECURITY__CORS_ALLOWED_ORIGINS=https://a.example.com,https://b.example.com
 ```
+
+启动时若存在无法对应到任何配置项的 `AIT_*` 变量，会打印 `warn` 日志 —— 
+拼错或沿用旧的单下划线写法（`AIT_SERVER_PORT`）不会静默失效。空值（`AIT_SERVER__PORT=`）
+等同未设置。
+
+两个已知限制，遇到时请改用配置文件：
+
+- 列表值里的逗号无法转义，因此 `security.dlp.sensitive_values` 这类值是任意文本的设置，
+  内容含逗号时不能用环境变量设置
+- 列表只有一个元素、且该元素形如数字或布尔时无法设置：`AIT_SECURITY__DLP__SENSITIVE_VALUES=13800138000`
+  会被解析成整数而不是列表。两个及以上元素不受影响
 
 </details>
 
@@ -147,22 +161,15 @@ ait -c /path/to/config.toml
 | POST | /v1/embeddings | 文本嵌入 |
 | POST | /v1/responses | 新版接口 |
 | GET | /v1/models | 模型列表 |
-| GET | /v1/health | 健康检查 |
+| GET | /health | 健康检查 |
 
 ## 支持的提供商类型
 
-- [x] llama.cpp 使用 OpenAI Compatible 接口 (llama-server)
-- [x] Ollama - 使用 OpenAI Compatible 接口
+- [x] llama.cpp (llama-server OpenAI Compatible 接口)
+- [x] Ollama (OpenAI Compatible 接口)
 - [x] DeepSeek
 - [x] Zhipu
-- [x] OpenCode Go (OpenAI Compatible)
-
-## TODO
-
-- [ ] OIDC with Authelia
-- [ ] APIKey with OIDC Bearer
-- [ ] Backend use Leptos
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE)。
+MIT.

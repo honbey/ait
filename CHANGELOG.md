@@ -2,11 +2,29 @@
 
 ## [v0.2.2] - Unreleased
 
+### Breaking Changes
+
+- **环境变量覆盖改用双下划线分隔层级** — 此前 `separator` 与前缀分隔符都是单个下划线，导致名字里含下划线的配置项（`server.cache_max_entries`、`proxy.timeout_secs`、`log.retention_days`、`database.reader_pool_size` 等约 30 项）**无法被覆盖且静默失效**，实际只有 9 个单词名可以覆盖。现在格式为 `AIT_<SECTION>__<KEY>`：
+  - `AIT_SERVER__PORT=9000`、`AIT_SERVER__CACHE_MAX_ENTRIES=500`、`AIT_SECURITY__DLP__ENABLED=true`
+  - 列表用逗号分隔：`AIT_SECURITY__CORS_ALLOWED_ORIGINS=https://a.example.com,https://b.example.com`
+  - 旧的单下划线写法（`AIT_SERVER_PORT`）不再生效，启动时会对无法对应到任何配置项的 `AIT_*` 变量打印 `warn`，不再静默
+  - 空值（`AIT_SERVER__PORT=`）等同未设置
+- **环境变量覆盖的两个已知限制** — 列表值内的逗号无法转义；列表只有单个元素且该元素形如数字或布尔时
+  （`AIT_SECURITY__DLP__SENSITIVE_VALUES=13800138000` 会被解析成整数）无法设置。两种情况请改用配置文件
+
 ### 修复
 
+- **流式上游错误响应体无大小上限** — 流式路径在收到非 2xx 时用 `response.text()` 读取上游响应体，该函数没有大小限制。上游若以「永不结束的 body」应答错误，代理会一直读完为止。现在两处响应体读取共用同一个受 `proxy.max_response_body_bytes` 约束的 helper
+- **`proxy.stream = false` 未覆盖客户端的 `"stream": true`** — 关闭流式时客户端自带的 `"stream": true` 会原样发给上游，导致上游按 SSE 返回、代理却按单个 JSON body 读取并以 `application/json` 返回 SSE 内容，用量统计也随解析失败一起丢失。现在 `stream` 标志无论开关都会写入；请求体不是 JSON 对象时改为报错，而非静默放行
+- **上游响应头近乎全量透传** — 此前「除黑名单外所有 `x-*` 头」都会透传。改为白名单 `proxy.forward_response_headers`：不配该项时默认 `["retry-after", "x-request-id", "x-ratelimit-*"]`，`[]` 一个都不转发，`["*"]` 全放行；支持尾部通配（`x-ratelimit-*`）。分帧头、`content-type`、`authorization`、`set-cookie` 无论怎么配都不透传
+- **文档与代码不符** — `max_response_body_bytes` 超限实际返回 502、`max_request_body_bytes` 超限由 axum 返回 413（原文档均写 400）；健康检查实际路径为 `/health`（README 原写 `/v1/health`）
 - **DB 闸门饱和改为返回 503** — 代理路径（API Key 校验、模型解析、`/v1/models`）与 admin 路径（`db_call`）的并发闸门占满后，此前会一直排队到 `run_blocking` 的 30s 截止才报错，客户端表现为请求长时间无响应。现在等待闸门超过 5s 即返回 `503 service_unavailable`，可直接重试
 - **admin 路径新增并发闸门** — `/api/*` 的 15 处 `db_call` 此前没有任何闸门，控制台轮询 `/api/data/*` 可占满阻塞池并把代理路径挤到排队。三个闸门（auth / model / admin）的宽度现在统一由阻塞池与 SQLite 连接数推导（默认 auth、model 各 10，admin 5），并随 `database.reader_pool_size` 变化
 - **admin 请求 60s 上限** — `/api/*` 超过 60s 未完成即返回 408。此前没有整体上限，卡住的请求会一直持有连接直到客户端放弃。底下每一步本就有界（`run_blocking` 30s、DuckDB `analytics_timeout_secs`），所以这一层只在那些都没兜住时才触发
+
+### 新增功能
+
+- **`proxy.forward_response_headers`** — 上游响应头透传白名单。不配该项时默认 `["retry-after", "x-request-id", "x-ratelimit-*"]`，`[]` 一个都不转发，`["*"]` 全放行；支持尾部通配（`x-ratelimit-*`）。分帧头、`content-type`、`authorization`、`set-cookie` 无论怎么配都不透传
 
 ### 优化
 

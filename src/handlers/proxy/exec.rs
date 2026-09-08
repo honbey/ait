@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use axum::{
     Json,
     body::Body,
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderName, StatusCode},
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
@@ -12,7 +12,8 @@ use reqwest::Request;
 use tokio::time::sleep;
 use tracing::{trace, warn};
 
-use crate::app::AppState;
+use crate::app::{AppState, collect_forwarded_headers};
+use crate::config::ConfigApp;
 use crate::db::ProxyEvent;
 use crate::error::AitError;
 use crate::providers::UpstreamProvider;
@@ -61,44 +62,6 @@ fn truncate_detail(text: &str) -> String {
     format!("{}...", &text[..end])
 }
 
-/// Whether an upstream response header may be relayed to the client.
-///
-/// Only `x-*` and `retry-after` are forwarded at all, and two groups of `x-*`
-/// headers are dropped on top of that:
-///
-/// - `x-forwarded-*` and `x-real-ip` describe the path a request took through
-///   the network. An upstream has no business setting them, and a reverse
-///   proxy sitting behind Ait would trust them.
-/// - Credential-ish headers, because the upstream request carries the
-///   provider's key: an upstream that echoes it must not have it relayed.
-fn is_forwardable_upstream_header(name: &HeaderName) -> bool {
-    // `HeaderName` stores its name normalized to lowercase, so `as_str` can be
-    // matched directly; lowercasing here allocated a String per header.
-    let name = name.as_str();
-    if !name.starts_with("x-") {
-        // The one non-`x-` header worth relaying: upstreams use it on 429s.
-        return name == "retry-after";
-    }
-    // A prefix rather than a fixed list for the forwarded family: vendors keep
-    // adding variants, and every one of them describes the client's own path.
-    !name.starts_with("x-forwarded-")
-        && !matches!(
-            name,
-            "x-real-ip" | "x-api-key" | "x-api-token" | "x-auth-token" | "x-authorization"
-        )
-}
-
-/// Collect the relayed headers from an upstream response.
-fn collect_x_headers(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
-    let mut filtered = Vec::new();
-    for (name, value) in headers {
-        if is_forwardable_upstream_header(name) {
-            filtered.push((name.clone(), value.clone()));
-        }
-    }
-    filtered
-}
-
 /// The id the upstream reports for a call in its `x-request-id` response
 /// header, which it sets even when the payload has no `id`.
 fn upstream_request_id_header(headers: &HeaderMap) -> Option<String> {
@@ -106,6 +69,51 @@ fn upstream_request_id_header(headers: &HeaderMap) -> Option<String> {
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string)
+}
+
+/// `proxy.max_response_body_bytes` as a `usize`.
+///
+/// `0` disables the cap, following the convention the rest of the config uses:
+/// `main` reads `max_request_body_bytes` the same way to decide whether to
+/// install a `DefaultBodyLimit` at all.
+fn max_response_body_bytes(config: &ConfigApp) -> usize {
+    match config.proxy.max_response_body_bytes {
+        0 => usize::MAX,
+        bytes => bytes as usize,
+    }
+}
+
+/// Read an upstream body into memory, refusing to grow past `max_body`.
+///
+/// Shared by both proxy paths: the non-streamed one returns the body to the
+/// client, the streamed one only logs it, and both have to be bounded - an
+/// upstream whose body never ends would otherwise be read in full.
+async fn read_capped_body(
+    response: reqwest::Response,
+    max_body: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    // Pre-size from Content-Length so a sizable body does not walk the buffer
+    // through repeated reallocations. The header is upstream-controlled, so it
+    // is trusted only up to MAX_BODY_HINT_BYTES.
+    let hint = response
+        .content_length()
+        .unwrap_or(0)
+        .min(max_body.min(MAX_BODY_HINT_BYTES) as u64) as usize;
+    let mut body = Vec::with_capacity(hint);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| {
+            let detail = truncate_detail(&e.to_string());
+            tracing::warn!("Upstream body read error: {}", detail);
+            trace!("Upstream body read error: {}", e);
+            BodyReadError::Transport
+        })?;
+        if body.len().saturating_add(chunk.len()) > max_body {
+            return Err(BodyReadError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Build a 502 error for upstream redirect responses.
@@ -194,7 +202,7 @@ pub(crate) async fn proxy_non_streamed(
         HeaderName::from_static("content-type"),
         "application/json".parse().unwrap(),
     );
-    for (name, value) in collect_x_headers(response.headers()) {
+    for (name, value) in collect_forwarded_headers(&state.forwarded_headers, response.headers()) {
         headers.insert(name, value);
     }
 
@@ -203,38 +211,11 @@ pub(crate) async fn proxy_non_streamed(
         "proxy_non_streamed: fetching body, elapsed={}ms",
         start.elapsed().as_millis()
     );
-    let max_body = match state.config.proxy.max_response_body_bytes {
-        0 => usize::MAX,
-        bytes => bytes as usize,
-    };
-    // Pre-size from Content-Length so a sizable body does not walk the buffer
-    // through repeated reallocations. The header is upstream-controlled, so it
-    // is trusted only up to MAX_BODY_HINT_BYTES.
-    let hint = response
-        .content_length()
-        .unwrap_or(0)
-        .min(max_body.min(MAX_BODY_HINT_BYTES) as u64) as usize;
-    let mut body = Vec::with_capacity(hint);
-    tokio::time::timeout(timeout, async {
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                let detail = truncate_detail(&e.to_string());
-                tracing::warn!("Upstream body read error: {}", detail);
-                trace!("Upstream body read error: {}", e);
-                BodyReadError::Transport
-            })?;
-            if body.len().saturating_add(chunk.len()) > max_body {
-                return Err(BodyReadError::TooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok::<_, BodyReadError>(())
-    })
-    .await
-    .map_err(|_| AitError::upstream_error(408, "upstream read timeout").into_response())?
-    .map_err(body_read_error_response)?;
-    let bytes = body;
+    let max_body = max_response_body_bytes(&state.config);
+    let bytes = tokio::time::timeout(timeout, read_capped_body(response, max_body))
+        .await
+        .map_err(|_| AitError::upstream_error(408, "upstream read timeout").into_response())?
+        .map_err(body_read_error_response)?;
     let upstream_id = upstream_id.or_else(|| parse_upstream_request_id(&bytes));
     trace!(
         model = model_name,
@@ -350,10 +331,17 @@ pub(crate) async fn proxy_streamed(
     }
 
     if !status.is_success() {
-        let body = tokio::time::timeout(timeout, response.text())
-            .await
-            .map_err(|_| AitError::upstream_error(408, "upstream read timeout").into_response())?
-            .unwrap_or_default();
+        // Capped like every other body read. This one only reaches the log,
+        // but an upstream that answered an error with a body that never ended
+        // was read in full here, which is a memory-fatal path for a proxy.
+        let body = tokio::time::timeout(
+            timeout,
+            read_capped_body(response, max_response_body_bytes(&state.config)),
+        )
+        .await
+        .map_err(|_| AitError::upstream_error(408, "upstream read timeout").into_response())?
+        .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body);
         let truncated = truncate_detail(&body);
         warn!("[proxy] upstream error {}: {}", status, truncated);
         trace!("[proxy] upstream error {} body: {}", status, body);
@@ -375,7 +363,7 @@ pub(crate) async fn proxy_streamed(
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache");
 
-    for (name, value) in collect_x_headers(response.headers()) {
+    for (name, value) in collect_forwarded_headers(&state.forwarded_headers, response.headers()) {
         stream_builder = stream_builder.header(name, value);
     }
 
@@ -389,16 +377,16 @@ pub(crate) async fn proxy_streamed(
     });
 
     let idle_timeout = Duration::from_secs(state.config.proxy.sse_idle_timeout_secs);
-    // Zero disables the cap for the two new guards; `sse_idle_timeout_secs`
-    // keeps its literal meaning so existing configs behave unchanged.
+    // `0` means "no cap" for the two guards below (`max_duration` and
+    // `max_bytes`), the way it does for the body limits elsewhere in the
+    // config. `sse_idle_timeout_secs` is deliberately not one of them: an idle
+    // deadline of zero would end every stream on first poll, so the config
+    // range check rejects that value at startup.
     let max_duration = match state.config.proxy.sse_max_duration_secs {
         0 => Duration::MAX,
         secs => Duration::from_secs(secs),
     };
-    let max_bytes = match state.config.proxy.max_response_body_bytes {
-        0 => usize::MAX,
-        bytes => bytes as usize,
-    };
+    let max_bytes = max_response_body_bytes(&state.config);
 
     base_event.upstream_request_id = upstream_id;
     let sse_stream = SseTransformStream {
@@ -430,6 +418,7 @@ pub(crate) async fn proxy_streamed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::ForwardedHeaders;
     use axum::http::{HeaderMap, StatusCode};
 
     #[test]
@@ -444,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_x_headers_filters_x_and_retry_after() {
+    fn collect_forwarded_headers_filters_x_and_retry_after() {
         let mut headers = HeaderMap::new();
         headers.insert("x-request-id", "abc123".parse().unwrap());
         headers.insert("x-ratelimit-remaining", "100".parse().unwrap());
@@ -452,7 +441,7 @@ mod tests {
         headers.insert("content-type", "application/json".parse().unwrap());
         headers.insert("authorization", "Bearer sk-x".parse().unwrap());
 
-        let collected = collect_x_headers(&headers);
+        let collected = collect_forwarded_headers(&ForwardedHeaders::default(), &headers);
         assert_eq!(collected.len(), 3);
         let names: Vec<String> = collected
             .iter()
@@ -464,7 +453,10 @@ mod tests {
     }
 
     #[test]
-    fn collect_x_headers_drops_proxy_chain_headers() {
+    fn collect_forwarded_headers_keeps_only_the_whitelisted_names() {
+        // Not a denylist: `x-forwarded-*` and `x-real-ip` are dropped because
+        // the default whitelist does not name them. `["*"]` relays them, so
+        // this test pins the default, not a rule about the proxy chain.
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
         headers.insert("x-forwarded-host", "evil.example.com".parse().unwrap());
@@ -472,22 +464,23 @@ mod tests {
         headers.insert("x-real-ip", "1.2.3.4".parse().unwrap());
         headers.insert("x-ratelimit-remaining", "100".parse().unwrap());
 
-        // Only the rate-limit header survives: the rest describe a path the
-        // upstream never saw.
-        let collected = collect_x_headers(&headers);
+        let collected = collect_forwarded_headers(&ForwardedHeaders::default(), &headers);
         assert_eq!(collected.len(), 1);
         assert_eq!(collected[0].0, "x-ratelimit-remaining");
     }
 
     #[test]
-    fn collect_x_headers_drops_credential_headers() {
+    fn collect_forwarded_headers_drops_unnamed_credential_headers() {
+        // Same mechanism as above: only `authorization` and `set-cookie` are
+        // withheld unconditionally. These three are dropped because they are not
+        // whitelisted, and `["*"]` would relay them.
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", "sk-upstream-secret".parse().unwrap());
         headers.insert("x-auth-token", "t".parse().unwrap());
         headers.insert("x-authorization", "Bearer t".parse().unwrap());
         headers.insert("x-request-id", "abc".parse().unwrap());
 
-        let names: Vec<String> = collect_x_headers(&headers)
+        let names: Vec<String> = collect_forwarded_headers(&ForwardedHeaders::default(), &headers)
             .iter()
             .map(|(n, _)| n.as_str().to_string())
             .collect();
@@ -495,11 +488,11 @@ mod tests {
     }
 
     #[test]
-    fn collect_x_headers_empty_when_no_matches() {
+    fn collect_forwarded_headers_empty_when_no_matches() {
         let mut headers = HeaderMap::new();
         headers.insert("content-type", "application/json".parse().unwrap());
         headers.insert("content-length", "42".parse().unwrap());
-        let collected = collect_x_headers(&headers);
+        let collected = collect_forwarded_headers(&ForwardedHeaders::default(), &headers);
         assert!(collected.is_empty());
     }
 
