@@ -13,7 +13,7 @@
 | 构建 | [Trunk 0.21.14](https://trunkrs.dev/) |
 | HTTP | [gloo-net 0.7](https://docs.rs/gloo-net/0.7) |
 | 存储 | [gloo-storage 0.4](https://docs.rs/gloo-storage)（Local → Session → Memory 回退链） |
-| 格式化 | [leptosfmt](https://github.com/bram2103/leptosfmt)（`cargo fmt` 不会格式化 view! 宏） |
+| 格式化 | [leptosfmt](https://github.com/bram209/leptosfmt)（`cargo fmt` 不会格式化 view! 宏） |
 | 国际化 | compile-time i18n（`locales/lang.json` → `build.rs` 生成 `K` 枚举） |
 
 ## 功能
@@ -39,6 +39,13 @@
 | `/console/logs` | 日志 | 代理请求日志查询与统计 |
 
 ## 开发
+
+工具链（wasm target、trunk、leptosfmt）一次装好，默认装到 `cargo` 所在的 bin 目录，
+因此在 PATH 上可直接调用；要换位置用 `CARGO_BIN` 覆盖：
+
+```bash
+bash scripts/install_rust_wasm.sh
+```
 
 ```bash
 # 开发模式（自动重编译）

@@ -12,7 +12,7 @@
 - **Web 管理界面** — 基于 Leptos 0.8 CSR 的 WASM 前端（ECharts 图表）
   - **Admin 管理** — 添加/更新/删除提供商和模型，注意：**Admin API 接口不鉴权**，鉴权完全交由前方反代服务
   - **API Key 管理** — 创建/启用/禁用/删除 API Key
-- **日志审计** — 访问日志（含 `X-Request-Id` 全链路追踪）、代理请求日志（含 Token 用量）、敏感操作审计日志，支持自动清理和简单的统计分析
+- **日志审计** — 访问日志（含 `X-Request-Id` 全链路追踪）、代理请求日志（含 Token 用量）、敏感操作审计日志，支持自动清理和简单的统计分析；可选把同样的事件以 **JSONL** 镜像到 tracing 输出（`log.jsonl.enabled`），供 Vector 等收集器旁路采集
 - **敏感信息检测（DLP）** — 请求体敏感字面量匹配（子串、区分大小写），命中即阻断请求
 
 ## 快速开始
@@ -78,6 +78,9 @@ duckdb_query_timeout_secs = 60
 level = "info"
 axum = "info"
 tower_http_trace = "info"
+
+[log.jsonl]
+enabled = false
 
 [proxy]
 timeout_secs = 300
