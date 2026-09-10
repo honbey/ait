@@ -1,14 +1,14 @@
 use duckdb::{Connection, Result};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 use super::analytics::{Analytics, AnalyticsError};
-use super::loki::LokiSink;
+use super::jsonl::JsonlSink;
 use super::models::{
     AccessEvent, AuditEvent, BucketEntry, LogEvent, ModelDistEntry, OverviewMetrics, ProxyEvent,
-    ProxyLogQueryParams, ProxyLogQueryResult, TokenDistEntry,
+    ProxyLogQueryParams, ProxyLogQueryResult, TokenDistEntry, send_shutdown,
 };
 use super::watchdog::QueryWatchdog;
 
@@ -20,7 +20,7 @@ pub struct LogManager {
     sender: mpsc::SyncSender<LogEvent>,
     analytics: Analytics,
     worker_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
-    loki: Option<LokiSink>,
+    jsonl: Option<JsonlSink>,
 }
 
 /// Pin DuckDB's memory ceiling and thread count.
@@ -129,17 +129,11 @@ impl LogManager {
             }
         });
 
-        let loki = if config.loki.enabled && !config.loki.url.is_empty() {
-            match LokiSink::new(&config.loki) {
-                Ok(sink) => {
-                    info!("[loki] push enabled -> {}", config.loki.url);
-                    Some(sink)
-                }
-                Err(e) => {
-                    warn!("[loki] init failed, sink disabled: {e}");
-                    None
-                }
-            }
+        // Nothing can fail at startup any more: there is no endpoint to reach
+        // and no credential to check, so an enabled sink is always enabled.
+        let jsonl = if config.jsonl.enabled {
+            info!("[jsonl] request log mirrored to the tracing output");
+            Some(JsonlSink::new())
         } else {
             None
         };
@@ -148,13 +142,13 @@ impl LogManager {
             sender,
             analytics,
             worker_handle: Arc::new(Mutex::new(Some(handle))),
-            loki,
+            jsonl,
         })
     }
 
     pub fn log_access(&self, event: AccessEvent) {
-        if let Some(loki) = &self.loki {
-            loki.send(LogEvent::Access(event.clone()));
+        if let Some(jsonl) = &self.jsonl {
+            jsonl.send(LogEvent::Access(event.clone()));
         }
         if let Err(e) = self.sender.try_send(LogEvent::Access(event)) {
             warn!("[logs] access buffer full, dropping event: {e}");
@@ -162,8 +156,8 @@ impl LogManager {
     }
 
     pub fn log_proxy(&self, event: ProxyEvent) {
-        if let Some(loki) = &self.loki {
-            loki.send(LogEvent::Proxy(Box::new(event.clone())));
+        if let Some(jsonl) = &self.jsonl {
+            jsonl.send(LogEvent::Proxy(Box::new(event.clone())));
         }
         if let Err(e) = self.sender.try_send(LogEvent::Proxy(Box::new(event))) {
             warn!("[logs] proxy buffer full, dropping event: {e}");
@@ -176,8 +170,8 @@ impl LogManager {
     /// proxy emits them (hundreds of thousands per second), which keeps the
     /// buffer from filling in practice.
     pub fn log_audit(&self, event: AuditEvent) {
-        if let Some(loki) = &self.loki {
-            loki.send(LogEvent::Audit(event.clone()));
+        if let Some(jsonl) = &self.jsonl {
+            jsonl.send(LogEvent::Audit(event.clone()));
         }
         if let Err(e) = self.sender.try_send(LogEvent::Audit(event)) {
             warn!("[logs] audit buffer full, dropping event: {e}");
@@ -231,28 +225,16 @@ impl LogManager {
         self.analytics.query_proxy_logs(params).await
     }
 
-    /// Hand the worker a shutdown event, retrying while the channel is full.
-    /// `send` would block indefinitely on a full channel, so the wait is
-    /// bounded; returns false when the signal could not be delivered.
-    fn signal_shutdown(&self) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match self.sender.try_send(LogEvent::Shutdown) {
-                Ok(()) => return true,
-                Err(mpsc::TrySendError::Disconnected(_)) => return false,
-                Err(mpsc::TrySendError::Full(_)) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(mpsc::TrySendError::Full(_)) => {
-                    warn!("[logs] shutdown signal not delivered; worker left running");
-                    return false;
-                }
-            }
-        }
+    /// How many events the JSONL mirror has written. Exists for tests: the
+    /// mirror reaches the log through the tracing writer, which a test on
+    /// another thread cannot observe.
+    #[cfg(test)]
+    pub(crate) fn jsonl_emitted(&self) -> u64 {
+        self.jsonl.as_ref().map(JsonlSink::emitted).unwrap_or(0)
     }
 
     pub fn shutdown(&self) {
-        let signaled = self.signal_shutdown();
+        let signaled = send_shutdown(&self.sender, "logs");
 
         // Joining a worker that never received the signal would hang, so only
         // wait when the shutdown was actually delivered.
@@ -262,8 +244,8 @@ impl LogManager {
         {
             let _ = handle.join();
         }
-        if let Some(loki) = &self.loki {
-            loki.shutdown();
+        if let Some(jsonl) = &self.jsonl {
+            jsonl.shutdown();
         }
         self.analytics.shutdown();
     }
@@ -546,6 +528,33 @@ mod tests {
         assert_eq!(method, "GET");
         assert_eq!(path_col, "/api/providers");
         assert_eq!(status, 200);
+    }
+
+    /// The wiring rather than the sink itself: the jsonl tests only ever call
+    /// the sink directly, so deleting the three `jsonl.send(...)` calls above
+    /// leaves them green. This is what stands behind those lines - and behind
+    /// the gate in front of them.
+    #[tokio::test]
+    async fn an_enabled_mirror_receives_what_the_manager_logs() {
+        let (state, _dir) = crate::test_utils::create_test_state();
+
+        let mut config = state.config.log.clone();
+        config.jsonl.enabled = true;
+        let mirror = LogManager::new(&config).unwrap();
+        mirror.log_proxy(make_proxy_event("m1", "200", 0));
+        // shutdown drains the channel and joins the worker, so anything handed
+        // over has been written by the time it returns.
+        mirror.shutdown();
+        assert!(mirror.jsonl_emitted() >= 1, "the mirror must see the event");
+
+        let plain = LogManager::new(&state.config.log).unwrap();
+        plain.log_proxy(make_proxy_event("m1", "200", 0));
+        plain.shutdown();
+        assert_eq!(
+            plain.jsonl_emitted(),
+            0,
+            "a disabled mirror must not be handed anything"
+        );
     }
 
     #[tokio::test]

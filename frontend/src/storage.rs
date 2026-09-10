@@ -15,10 +15,14 @@ enum Backend {
 }
 
 fn probe<S: Storage>() -> bool {
-    web_sys::window().is_some() && S::set("__gloo_probe__", true).is_ok() && {
-        S::delete("__gloo_probe__");
-        true
+    if web_sys::window().is_none() {
+        return false;
     }
+    let usable = S::set("__gloo_probe__", true).is_ok();
+    // Runs on every path so a failed or interrupted probe cannot leave the key
+    // in the user's storage for the lifetime of the origin.
+    S::delete("__gloo_probe__");
+    usable
 }
 
 fn probe_backend() -> Backend {

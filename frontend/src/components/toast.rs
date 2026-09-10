@@ -102,36 +102,31 @@ pub fn ToastContainer() -> impl IntoView {
 
     view! {
         <div class="fixed top-4 right-4 z-[100] flex flex-col gap-2 pointer-events-none">
-            {move || {
-                toast
-                    .toasts
-                    .get()
-                    .into_iter()
-                    .map(|data| {
-                        let (bg, border, text, icon) = toast_style(data.level);
-                        view! {
-                            <div class=format!(
-                                "flex items-center gap-2 px-4 py-3 rounded-lg \
-                                    border shadow-lg {} {} {} pointer-events-auto",
-                                bg,
-                                border,
-                                text,
-                            )>
-                                <i class=format!("fas {}", icon)></i>
-                                <span class="text-sm font-medium">{data.message.clone()}</span>
-                                <button
-                                    class="ml-auto text-current opacity-50 \
-                                    hover:opacity-100 cursor-pointer \
-                                    transition-opacity active:scale-95"
-                                    on:click=move |_| toast.remove(data.id)
-                                >
-                                    <i class="fas fa-times"></i>
-                                </button>
-                            </div>
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            }}
+            <For each=move || toast.toasts.get() key=|data| data.id let:data>
+                {
+                    let (bg, border, text, icon) = toast_style(data.level);
+                    view! {
+                        <div class=format!(
+                            "flex items-center gap-2 px-4 py-3 rounded-lg \
+                                border shadow-lg {} {} {} pointer-events-auto",
+                            bg,
+                            border,
+                            text,
+                        )>
+                            <i class=format!("fas {}", icon)></i>
+                            <span class="text-sm font-medium">{data.message.clone()}</span>
+                            <button
+                                class="ml-auto text-current opacity-50 \
+                                hover:opacity-100 cursor-pointer \
+                                transition-opacity active:scale-95"
+                                on:click=move |_| toast.remove(data.id)
+                            >
+                                <i class="fas fa-times"></i>
+                            </button>
+                        </div>
+                    }
+                }
+            </For>
         </div>
     }
 }

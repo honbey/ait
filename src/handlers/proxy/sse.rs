@@ -18,6 +18,25 @@ use super::guard::{ID_KEY, USAGE_KEY, UsageTokens, parse_upstream_request_id, pa
 /// (split at the last newline) or a broken upstream (fail the stream).
 const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 
+/// The error object a stream the proxy cut short ends with.
+///
+/// An upstream that kept sending after its own `[DONE]` makes the client see
+/// `[DONE]` twice. That is harmless: the SSE spec has clients stop at the
+/// first, and it is what that upstream already did before this existed.
+///
+/// The response is already committed as 200 `text/event-stream`, so a failure
+/// can only be reported inside the stream: bytes that just stop are
+/// indistinguishable from a complete answer. OpenAI clients read `error` off a
+/// data line and stop at `[DONE]`, which is why both are sent. Built here
+/// rather than through `transform_response`: this is the proxy's own message,
+/// not upstream content, and it must reach the client verbatim.
+fn terminal_error_chunk(status: &str, msg: &str) -> bytes::Bytes {
+    let body = serde_json::json!({
+        "error": {"message": msg, "type": "upstream_error", "code": status},
+    });
+    bytes::Bytes::from(format!("data: {body}\n\ndata: [DONE]\n\n"))
+}
+
 /// Whether `needle` occurs anywhere in `haystack`.
 ///
 /// Used to gate the per-event JSON parses below: building a
@@ -111,7 +130,12 @@ impl<S> SseTransformStream<S> {
         }
     }
 
-    /// Fail the stream with a status and message, discarding the buffered bytes.
+    /// Fail the stream with a status and message, discarding the buffered
+    /// bytes and telling the client why. `done` is set, so the next poll ends
+    /// the stream after this one chunk.
+    ///
+    /// The chunk is deliberately left out of `response_body_size`: that field
+    /// counts what upstream sent, and this is the proxy's own message.
     fn fail_stream(
         &mut self,
         status: &str,
@@ -121,7 +145,7 @@ impl<S> SseTransformStream<S> {
         self.event.error_message = Some(msg.to_string());
         self.done = true;
         self.finalize_log();
-        Poll::Ready(None)
+        Poll::Ready(Some(Ok(terminal_error_chunk(status, msg))))
     }
 
     fn split_event(&mut self, event_end: usize) -> bytes::Bytes {
@@ -163,16 +187,18 @@ impl<S> SseTransformStream<S> {
     }
 
     /// End the stream with a 504, recording `msg` as the failure reason.
+    /// Ends the stream because the proxy's own clock ran out, not because
+    /// upstream did. Same terminal chunk as [`Self::fail_stream`]: a stream
+    /// that just stops is indistinguishable from a complete one, and this
+    /// deadline is invisible to the client otherwise.
     fn timeout_stream(&mut self, msg: &str) -> Poll<Option<Result<bytes::Bytes, std::io::Error>>> {
-        self.event.status = "504".to_string();
-        self.event.error_message = Some(msg.to_string());
         tracing::warn!(
             model = self.event.model_name,
             provider = self.event.provider_name,
             "{}",
             msg
         );
-        self.finalize_stream()
+        self.fail_stream("504", msg)
     }
 
     fn finalize_log(&mut self) {
@@ -193,16 +219,25 @@ impl<S> SseTransformStream<S> {
     fn finalize_stream(&mut self) -> Poll<Option<Result<bytes::Bytes, std::io::Error>>> {
         self.done = true;
         self.record_ttfb();
+
+        // A stream is not required to end on a blank line, so the tail of the
+        // buffer is an event like any other and gets the same treatment: usage
+        // is read out of it and it is counted, both before the record below is
+        // written. Sending it through `transform_response` whole used to skip
+        // both - it is not how a complete event is handled either, so the last
+        // event also missed the model the proxy stamps on it.
+        //
+        // Which is why it goes out through `split_event` rather than being
+        // transformed here: that transforms the bytes, counts them and empties
+        // the buffer, leaving one rule for how forwarded bytes are tallied
+        // instead of a second copy of it here to drift away from the first.
+        let flushed = (!self.buf.is_empty()).then(|| self.split_event(self.buf.len()));
         self.finalize_log();
 
-        if !self.buf.is_empty() {
-            let remaining = std::mem::take(&mut self.buf);
-            let transformed = self
-                .upstream
-                .transform_response(&remaining, &self.model_name);
-            return Poll::Ready(Some(Ok(bytes::Bytes::from(transformed))));
+        match flushed {
+            Some(chunk) => Poll::Ready(Some(Ok(chunk))),
+            None => Poll::Ready(None),
         }
-        Poll::Ready(None)
     }
 
     /// Take the upstream's id from a payload when the response header did not
@@ -224,6 +259,16 @@ impl<S> SseTransformStream<S> {
         for line in text.lines() {
             // SSE allows `data:` with or without one separating space; the
             // space is not part of the payload, and upstreams emit both forms.
+            //
+            // One `data:` line in, one out. The spec also allows several per
+            // event, rejoined with a newline by the client, and those still
+            // travel correctly - what an upstream like that loses is the
+            // injection only, because `transform_response` then sees a
+            // fragment rather than a document, which is not JSON and so passes
+            // through untouched. Rejoining would mean buffering a whole event
+            // before emitting it, which is not worth it for upstreams none of
+            // the targeted ones are: OpenAI-compatible streams put one JSON
+            // document on one line.
             let payload = line
                 .strip_prefix("data:")
                 .map(|rest| rest.strip_prefix(' ').unwrap_or(rest));
@@ -618,6 +663,48 @@ mod tests {
         assert!(s.user_tokens.is_none());
     }
 
+    /// A stream is not required to end on a blank line, and the event left in
+    /// the buffer when upstream ends is the one that carries `usage`. Flushing
+    /// that tail as one blob used to skip the extraction, so the counts fell
+    /// back to the estimate seeded from the request body.
+    #[tokio::test]
+    async fn usage_in_a_final_event_without_a_blank_line_is_captured() {
+        let (state, _dir) = create_test_state_fast_logs();
+        let mut s = make_stream(
+            stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                b"data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n",
+            ))]),
+            state.log_manager,
+        );
+
+        // One poll: the tail is flushed and the stream ends in the same turn.
+        let flushed = poll_stream(&mut s).expect("the unterminated tail must be forwarded");
+        assert!(poll_stream(&mut s).is_none());
+
+        let tail = flushed.expect("the tail is not an error");
+        let text = std::str::from_utf8(&tail).unwrap();
+        // The other half of the fix, and the one that changes what the client
+        // receives: the tail is an event like any other now, so it carries the
+        // fields the proxy stamps on one. Passing it to `transform_response`
+        // whole meant it arrived as `data: {...}`, which is not JSON, so
+        // nothing was injected.
+        assert!(
+            text.contains("\"model\":\"test-model\""),
+            "the tail must carry the model: {text}"
+        );
+        assert!(
+            text.contains("\"system_fingerprint\":\"ait-proxy\""),
+            "the tail must carry the fingerprint: {text}"
+        );
+
+        assert_eq!(s.event.prompt_tokens, Some(7));
+        assert_eq!(s.event.total_tokens, Some(10));
+        assert!(
+            s.event.response_body_size.unwrap_or(0) > 0,
+            "upstream bytes that reached the client must be counted"
+        );
+    }
+
     #[test]
     fn contains_bytes_needs_the_whole_needle() {
         // A payload shorter than the needle must not panic inside `windows`,
@@ -744,8 +831,11 @@ mod tests {
         let big = bytes::Bytes::from(vec![b'x'; MAX_SSE_BUFFER_BYTES + 100]);
         let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = vec![Ok(big)];
         let mut s = make_stream(stream::iter(chunks), state.log_manager);
-        let item = poll_stream(&mut s);
-        assert!(item.is_none());
+        let item = poll_stream(&mut s).expect("a cut-off stream must say why");
+        let item = item.expect("the final event must not be an error");
+        let text = std::str::from_utf8(&item).unwrap();
+        assert!(text.contains("data: [DONE]"), "stream must end with [DONE]");
+        assert!(poll_stream(&mut s).is_none(), "stream must end after it");
         assert!(s.done);
         assert_eq!(s.event.status, "502");
         assert!(s.event.error_message.is_some());
@@ -792,6 +882,9 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(120)).await;
 
+        let last = poll_stream(&mut s).expect("an idle timeout must say why");
+        let last = last.expect("the final event must not be an error");
+        assert!(std::str::from_utf8(&last).unwrap().contains("data: [DONE]"));
         assert!(poll_stream(&mut s).is_none());
         assert!(s.done);
         assert_eq!(s.event.status, "504");
@@ -809,19 +902,18 @@ mod tests {
             Duration::ZERO,
             usize::MAX,
         );
+        let last = poll_stream(&mut s).expect("a cut-off stream must say why");
+        let last = last.expect("the final event must not be an error");
+        let text = std::str::from_utf8(&last).unwrap();
+        assert!(text.contains("max duration"), "{text:?}");
+        assert!(text.contains("data: [DONE]"), "{text:?}");
         assert!(poll_stream(&mut s).is_none());
         assert!(s.done);
         assert_eq!(s.event.status, "504");
-        assert!(
-            s.event
-                .error_message
-                .as_deref()
-                .is_some_and(|m| m.contains("max duration"))
-        );
     }
 
     #[tokio::test]
-    async fn stream_exceeding_max_bytes_is_cut_off() {
+    async fn stream_exceeding_max_bytes_ends_with_error_and_done() {
         let (state, _dir) = create_test_state_fast_logs();
         let chunks: Vec<Result<bytes::Bytes, std::io::Error>> =
             vec![Ok(bytes::Bytes::from_static(b"data: {\"choices\":[]}\n\n"))];
@@ -832,7 +924,28 @@ mod tests {
             Duration::MAX,
             1,
         );
-        assert!(poll_stream(&mut s).is_none());
+        let chunk = poll_stream(&mut s).expect("a cut-off stream must say why");
+        let chunk = chunk.expect("the final event must not be an error");
+        let text = std::str::from_utf8(&chunk).unwrap();
+        let payload = text.strip_prefix("data: ").unwrap();
+        let (payload, _) = payload.split_once("\n\n").unwrap();
+        let error: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(error["error"]["code"], "502");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("max response size"))
+        );
+        assert!(
+            text.contains("data: [DONE]"),
+            "clients stop reading at [DONE]: {text:?}"
+        );
+        // Proxy-generated, so it must not be rewritten as upstream content.
+        assert!(
+            !text.contains("ait-proxy"),
+            "terminal chunk must pass through verbatim: {text:?}"
+        );
+        assert!(poll_stream(&mut s).is_none(), "stream must end after it");
         assert!(s.done);
         assert_eq!(s.event.status, "502");
     }

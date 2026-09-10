@@ -10,12 +10,40 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
+use dashmap::DashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub(crate) const CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Read `key` from a sliding-TTL cache, refreshing its timestamp only once a
+/// quarter of the TTL is gone.
+///
+/// Two steps on purpose. `get` takes a shard *read* lock; the write lock is
+/// taken separately, and only for the minority of hits that are old enough to
+/// slide. Reading with `get_mut` instead made every proxied request serialize
+/// on a shard write lock for what is usually a pure read: the `age >= TTL/4`
+/// guard limits how often the timestamp is *written*, but not how often the
+/// write lock is *acquired*. The read guard is dropped before `get_mut`
+/// because DashMap's locks are not reentrant.
+pub(crate) fn sliding_cache_read<T: Clone>(
+    map: &DashMap<String, (T, Instant)>,
+    key: &str,
+) -> Option<T> {
+    // Stays its own statement: the `Ref` is dropped when it ends, so the
+    // `get_mut` below cannot deadlock against it.
+    let hit = map.get(key).and_then(|entry| {
+        let age = entry.1.elapsed();
+        (age < CACHE_TTL).then(|| (entry.0.clone(), age >= CACHE_TTL / 4))
+    });
+    let (value, needs_slide) = hit?;
+    if needs_slide && let Some(mut entry) = map.get_mut(key) {
+        entry.1 = Instant::now();
+    }
+    Some(value)
+}
 
 /// Extract the Bearer token from the Authorization header.
 ///
@@ -94,21 +122,10 @@ pub async fn auth_middleware(
     }
 
     // Cache hit — every entry here is a valid key, so the TTL always slides.
-    if let Some(mut entry) = state.api_key_cache.get_mut(&hash) {
-        let age = entry.1.elapsed();
-        if age < CACHE_TTL {
-            // Only once a slice of the TTL is gone: sliding on every hit would
-            // take a shard write lock on the proxy hot path for a pure read.
-            if age >= CACHE_TTL / 4 {
-                entry.1 = Instant::now();
-            }
-            let cached = entry.0.clone();
-            drop(entry);
-            verify_key(&cached, &mut req)?;
-            req.extensions_mut().insert(client_ip);
-            return Ok(next.run(req).await);
-        }
-        drop(entry);
+    if let Some(cached) = sliding_cache_read(&state.api_key_cache, &hash) {
+        verify_key(&cached, &mut req)?;
+        req.extensions_mut().insert(client_ip);
+        return Ok(next.run(req).await);
     }
 
     // Cache miss or stale — load from DB. Valid keys share one cache; invalid
@@ -147,10 +164,13 @@ pub async fn auth_middleware(
             verify_key(&info, &mut req)?;
         }
         None => {
-            if still_current
-                && state.negative_key_cache.len() < state.config.server.cache_max_entries as usize
-            {
-                state.negative_key_cache.insert(hash, Instant::now());
+            if still_current {
+                insert_capped(
+                    &state.negative_key_cache,
+                    &hash,
+                    Instant::now(),
+                    state.config.server.cache_max_entries as usize,
+                );
             }
             return Err(unauthorized("Unauthorized: invalid or missing API key"));
         }
@@ -322,6 +342,38 @@ mod tests {
             state.api_key_cache.len() <= 4,
             "api key cache grew past the cap: {}",
             state.api_key_cache.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_key_cache_evicts_the_oldest_past_the_cap() {
+        // A bare `len() < cap` check stops recording once the map fills with
+        // entries that are still fresh, so a spray of new bogus tokens would
+        // all fall through to SQLite until the next sweep.
+        let (mut state, _dir) = create_test_state();
+        Arc::make_mut(&mut state.config).server.cache_max_entries = 4;
+        let router = test_router(state.clone());
+
+        let mut hashes = Vec::new();
+        for i in 0..8 {
+            let token = format!("bogus-{i}");
+            hashes.push(hash_key(&token));
+            let resp = send_request(&router, Method::GET, "/v1/models", Some(&token), None).await;
+            assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+        }
+
+        assert!(
+            state.negative_key_cache.len() <= 4,
+            "negative key cache grew past the cap: {}",
+            state.negative_key_cache.len()
+        );
+        assert!(
+            !state.negative_key_cache.contains_key(&hashes[0]),
+            "the oldest entry must be the one dropped"
+        );
+        assert!(
+            state.negative_key_cache.contains_key(&hashes[7]),
+            "the newest entry must be kept"
         );
     }
 

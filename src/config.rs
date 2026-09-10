@@ -94,8 +94,20 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub health_detail: bool,
+    /// How long a detailed /health answer reuses its database probe before
+    /// probing again. The probe takes a blocking thread, and an orchestrator
+    /// polling every few seconds would otherwise keep one busy whenever
+    /// SQLite is slow.
+    pub health_cache_secs: u64,
     pub cache_cleanup_interval_secs: u64,
     pub cache_max_entries: u64,
+    /// How long a client may take to send a complete request head. `0` never
+    /// gives up. Without a bound here a single connection that dribbles a few
+    /// bytes of headers at a time holds a connection slot forever (Slowloris),
+    /// and enough of them make the listener useless. It says nothing about how
+    /// long a response may take: streaming and long upstream calls are
+    /// unaffected.
+    pub header_read_timeout_secs: u64,
     pub graceful_timeout_secs: u64,
     /// Reverse proxies allowed to set `X-Forwarded-For` / `Remote-User`.
     /// Each entry is an IP address or a CIDR block; an unusable entry is
@@ -142,7 +154,7 @@ pub struct LogConfig {
     pub proxy_log_timeout_secs: u64,
     /// Workers draining the analytics queue. Each owns a DuckDB connection, so
     /// this caps concurrent analytics queries; the queue in front of them is
-    /// bounded too, and a request arriving with no room is refused with 429
+    /// bounded too, and a request arriving with no room is refused with 503
     /// rather than waiting for a worker to free up.
     pub analytics_workers: usize,
     /// Memory ceiling for the log/analytics database, in MiB. DuckDB otherwise
@@ -160,60 +172,13 @@ pub struct LogConfig {
     /// that can never be joined at shutdown.
     pub duckdb_query_timeout_secs: u64,
     #[serde(default)]
-    pub loki: LokiConfig,
+    pub jsonl: JsonlConfig,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct LokiConfig {
+#[derive(Debug, Default, Deserialize, Serialize, Clone)]
+pub struct JsonlConfig {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default = "default_loki_labels")]
-    pub labels: HashMap<String, String>,
-    #[serde(default = "default_loki_batch")]
-    pub batch_size: u64,
-    #[serde(default = "default_loki_interval")]
-    pub interval_secs: u64,
-    #[serde(default = "default_loki_timeout")]
-    pub timeout_secs: u64,
-    #[serde(default)]
-    pub basic_auth_user: Option<String>,
-    #[serde(default)]
-    pub basic_auth_password: Option<String>,
-    #[serde(default)]
-    pub bearer_token: Option<String>,
-}
-
-impl Default for LokiConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            url: String::new(),
-            labels: default_loki_labels(),
-            batch_size: default_loki_batch(),
-            interval_secs: default_loki_interval(),
-            timeout_secs: default_loki_timeout(),
-            basic_auth_user: None,
-            basic_auth_password: None,
-            bearer_token: None,
-        }
-    }
-}
-
-fn default_loki_labels() -> HashMap<String, String> {
-    let mut m = HashMap::new();
-    m.insert("app".to_string(), "ait".to_string());
-    m
-}
-fn default_loki_batch() -> u64 {
-    100
-}
-fn default_loki_interval() -> u64 {
-    5
-}
-fn default_loki_timeout() -> u64 {
-    5
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -296,10 +261,12 @@ const MAX_PROMPT_DIVISOR: u64 = 5;
 /// `u64::MAX` means no upper bound; [`bounds_message`] leaves it out of the
 /// error rather than printing an eighteen-digit number.
 ///
-/// Settings whose zero form is a documented "off" are deliberately absent, and
-/// so is `log.retention_days`, which accepts 0: `proxy.sse_max_duration_secs`,
-/// `proxy.max_request_body_bytes`, `proxy.max_response_body_bytes` and
-/// `log.duckdb_query_timeout_secs` all read 0 as "no cap" / "no watchdog".
+/// Settings whose zero form is a documented "off" are deliberately absent:
+/// `proxy.sse_max_duration_secs`, `proxy.max_request_body_bytes`,
+/// `proxy.max_response_body_bytes` and `log.duckdb_query_timeout_secs` all read
+/// 0 as "no cap" / "no watchdog". `log.retention_days` accepts 0 too, and
+/// `AppState::new` warns about it: the cutoff is `now`, so the next cleanup
+/// drops every row - valid, but almost never what was meant.
 type Range = (&'static str, fn(&ConfigApp) -> u64, u64, u64);
 
 const RANGES: &[Range] = &[
@@ -313,6 +280,14 @@ const RANGES: &[Range] = &[
         "server.cache_cleanup_interval_secs",
         |c| c.server.cache_cleanup_interval_secs,
         1,
+        u64::MAX,
+    ),
+    // Below 5s the cache stops absorbing a typical probe interval, which is
+    // the only thing it is there to prevent.
+    (
+        "server.health_cache_secs",
+        |c| c.server.health_cache_secs,
+        5,
         u64::MAX,
     ),
     // Zero would let the shutdown watcher force an exit before in-flight
@@ -404,10 +379,10 @@ const RANGES: &[Range] = &[
 type CrossFieldCheck = fn(&ConfigApp) -> Result<(), String>;
 
 const CROSS_FIELD_CHECKS: &[CrossFieldCheck] = &[
-    check_loki_credentials,
     check_cors_origins,
     check_bind_host,
     check_forward_response_headers,
+    check_admin_timeout_headroom,
 ];
 
 fn bounds_message(key: &str, min: u64, max: u64) -> String {
@@ -416,20 +391,6 @@ fn bounds_message(key: &str, min: u64, max: u64) -> String {
     } else {
         format!("{key} must be between {min} and {max}")
     }
-}
-
-/// Half a credential pair would ship logs with no auth header at all, which is
-/// worse than refusing to start.
-fn check_loki_credentials(config: &ConfigApp) -> Result<(), String> {
-    let credentials = &config.log.loki;
-    if credentials.basic_auth_user.is_some() != credentials.basic_auth_password.is_some() {
-        return Err(
-            "log.loki.basic_auth_user and log.loki.basic_auth_password must be \
-             set together (or neither)"
-                .to_string(),
-        );
-    }
-    Ok(())
 }
 
 /// An origin is compared against the request's `Origin` header verbatim, so a
@@ -472,6 +433,65 @@ fn check_bind_host(config: &ConfigApp) -> Result<(), String> {
             "server.host must be an IP address, got '{}'",
             config.server.host
         ));
+    }
+    Ok(())
+}
+
+/// Ceiling on an admin request.
+///
+/// Every admin path is bounded underneath - `run_blocking` gives up after 30s,
+/// the configured DuckDB deadlines below - so this only fires when something is
+/// stuck despite those. Without it the request would wait for the client to
+/// give up instead of answering.
+///
+/// Below the `proxy_read_timeout` the reference deployment in
+/// docs/auth-proxy.md puts on `/api` (60s), and above
+/// [`crate::blocking::BLOCKING_TIMEOUT`] plus the gate wait: reached before the
+/// reverse proxy's own cap expires, a 504 answers first and says nothing, so
+/// the transparent abort this layer exists to prevent would simply move one
+/// hop upstream. Changing it means changing that timeout too.
+/// The lower bound is pinned by `admin_timeout_clears_the_steps_under_it`.
+///
+/// It lives here rather than beside the layer it configures because
+/// [`check_admin_timeout_headroom`] validates against it, and validation sits
+/// below the composition root. [`crate::app::GATE_ACQUIRE_TIMEOUT`] and
+/// [`crate::blocking::BLOCKING_TIMEOUT`] are placed the same way.
+pub(crate) const ADMIN_TIMEOUT_SECS: u64 = 45;
+
+/// Keep the deadlines a request can sit waiting on clear of the admin ceiling.
+///
+/// The other pieces of that budget are fixed - the gate wait and
+/// `run_blocking`'s own bound - and a unit test beside the constant pins them.
+/// These two are settable, and one set at or above the ceiling means a request
+/// the operator has licensed to run for 90s is answered 408 from the inside at
+/// the ceiling, on every slow analytics page, with the config looking correct
+/// and the timeout layer looking like the fault.
+///
+/// Deliberately not `log.duckdb_query_timeout_secs` (60s by default, so it
+/// would fail this check as written): that one arms the DuckDB watchdog at
+/// `db/watchdog.rs`, and a query runs under `min(it, caller deadline)` - so it
+/// is an upper bound no request reaches, and keeping the two below it here is
+/// what guarantees that. It is the interval at which the watchdog looks, not
+/// a wait any client is doing.
+fn check_admin_timeout_headroom(config: &ConfigApp) -> Result<(), String> {
+    let ceiling = ADMIN_TIMEOUT_SECS;
+    for (key, secs) in [
+        (
+            "log.proxy_log_timeout_secs",
+            config.log.proxy_log_timeout_secs,
+        ),
+        (
+            "log.analytics_timeout_secs",
+            config.log.analytics_timeout_secs,
+        ),
+    ] {
+        if secs >= ceiling {
+            return Err(format!(
+                "{key} is {secs}s but /api requests are cut off at {ceiling}s: \
+                 every request slow enough to reach that deadline answers 408 \
+                 before it can finish. Set {key} below {ceiling}."
+            ));
+        }
     }
     Ok(())
 }
@@ -555,7 +575,7 @@ fn env_override_path(name: &str) -> Option<String> {
 /// Derived from the value itself rather than from a hand-maintained list, so it
 /// cannot drift from the structs.
 ///
-/// This serializes the whole config, `log.loki.basic_auth_password` included.
+/// This serializes the whole config, secrets included.
 /// The result is paths and nothing else, but the intermediate value is not:
 /// never log it, return it in a response, or put it anywhere else a secret
 /// should not reach.
@@ -666,8 +686,10 @@ impl ConfigApp {
             .set_default("server.host", "127.0.0.1")?
             .set_default("server.port", 8000u16)?
             .set_default("server.health_detail", false)?
+            .set_default("server.health_cache_secs", 30u64)?
             .set_default("server.cache_cleanup_interval_secs", 300u64)?
             .set_default("server.cache_max_entries", 1000u64)?
+            .set_default("server.header_read_timeout_secs", 30u64)?
             .set_default("server.graceful_timeout_secs", 10u64)?
             .set_default("server.trusted_proxies", vec!["127.0.0.1", "::1"])?
             .set_default("server.trusted_proxy_hops", 1u64)?
@@ -754,6 +776,7 @@ mod tests {
         assert_eq!(config.server.host, "127.0.0.1");
         assert_eq!(config.server.port, 8000);
         assert_eq!(config.server.trusted_proxy_hops, 1);
+        assert_eq!(config.server.health_cache_secs, 30);
         assert!(config.auth.enabled);
         assert_eq!(config.database.path, "./data/ait.db");
         assert_eq!(config.log.path, "./data/ait-logs.duckdb");
@@ -790,6 +813,25 @@ health_detail = true
         assert_eq!(config.proxy.timeout_secs, 300);
         assert!(config.proxy.stream);
         assert_eq!(config.proxy.max_response_body_bytes, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn health_cache_secs_below_five_is_rejected() {
+        for bad in [0, 4] {
+            let (_dir, path) = write_toml(&format!("[server]\nhealth_cache_secs = {bad}\n"));
+            let err = ConfigApp::new(Some(&path)).unwrap_err();
+            assert!(
+                err.to_string().contains("health_cache_secs"),
+                "health_cache_secs = {bad} must be rejected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_cache_secs_at_the_minimum_is_accepted() {
+        let (_dir, path) = write_toml("[server]\nhealth_cache_secs = 5\n");
+        let config = ConfigApp::new(Some(&path)).unwrap();
+        assert_eq!(config.server.health_cache_secs, 5);
     }
 
     #[test]
@@ -892,6 +934,84 @@ retention_days = 99999999999999999
             err.to_string().contains("retention_days"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Both sit under the admin ceiling with room to spare by default, so what
+    /// has to be pinned is that raising either one is what fails.
+    #[test]
+    fn duckdb_deadline_at_the_admin_ceiling_rejected() {
+        let (_dir, path) = write_toml(&format!(
+            r#"
+[log]
+proxy_log_timeout_secs = {}
+"#,
+            ADMIN_TIMEOUT_SECS
+        ));
+        let err = ConfigApp::new(Some(&path)).unwrap_err();
+        assert!(
+            err.to_string().contains("proxy_log_timeout_secs"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn analytics_deadline_beyond_the_admin_ceiling_rejected() {
+        let (_dir, path) = write_toml(&format!(
+            r#"
+[log]
+analytics_timeout_secs = {}
+"#,
+            ADMIN_TIMEOUT_SECS + 30
+        ));
+        let err = ConfigApp::new(Some(&path)).unwrap_err();
+        assert!(
+            err.to_string().contains("analytics_timeout_secs"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// The accepting side of the same boundary: without it, loosening that
+    /// `>=` to `>` would ship silently - both rejection tests above pass
+    /// either way.
+    #[test]
+    fn duckdb_deadline_just_under_the_admin_ceiling_is_accepted() {
+        let deadline = ADMIN_TIMEOUT_SECS - 1;
+        let (_dir, path) = write_toml(&format!(
+            r#"
+[log]
+proxy_log_timeout_secs = {deadline}
+analytics_timeout_secs = {deadline}
+"#
+        ));
+        let config = ConfigApp::new(Some(&path)).expect("must load");
+        assert_eq!(config.log.proxy_log_timeout_secs, deadline);
+        assert_eq!(config.log.analytics_timeout_secs, deadline);
+    }
+
+    /// The defaults are what every deployment runs, so the checks above mean
+    /// nothing if one of them trips on its own.
+    #[test]
+    fn default_duckdb_deadlines_fit_under_the_admin_ceiling() {
+        // Nothing here touches `[log]`, so both deadlines are whatever
+        // `set_default` supplies - i.e. what every deployment gets.
+        let (_dir, path) = write_toml("[server]\nport = 8000\n");
+        let config = ConfigApp::new(Some(&path)).expect("defaults must load");
+        for (key, secs) in [
+            (
+                "log.proxy_log_timeout_secs",
+                config.log.proxy_log_timeout_secs,
+            ),
+            (
+                "log.analytics_timeout_secs",
+                config.log.analytics_timeout_secs,
+            ),
+        ] {
+            assert!(
+                secs < ADMIN_TIMEOUT_SECS,
+                "the default {key} of {secs}s leaves no headroom under the \
+                 admin ceiling"
+            );
+        }
     }
 
     #[test]
@@ -1116,40 +1236,17 @@ duckdb_threads = 4
         }
     }
 
+    /// Nothing about the JSONL mirror can fail to start, so the only thing
+    /// worth pinning is that the setting is read at all - an unknown key would
+    /// be silently ignored by the config crate.
     #[test]
-    fn loki_half_configured_basic_auth_rejected() {
-        // Only one half set would ship events with no auth header at all.
-        for toml in [
-            r#"[log.loki]
-enabled = true
-url = "http://loki:3100"
-basic_auth_user = "u""#,
-            r#"[log.loki]
-enabled = true
-url = "http://loki:3100"
-basic_auth_password = "p""#,
-        ] {
-            let (_dir, path) = write_toml(toml);
-            let err = ConfigApp::new(Some(&path)).unwrap_err();
-            assert!(
-                err.to_string().contains("basic_auth"),
-                "unexpected error: {err}"
-            );
-        }
-    }
+    fn jsonl_mirror_defaults_off_and_can_be_enabled() {
+        let (_dir, path) = write_toml("[server]\nport = 8000\n");
+        assert!(!ConfigApp::new(Some(&path)).unwrap().log.jsonl.enabled);
 
-    #[test]
-    fn loki_full_basic_auth_accepted() {
-        let (_dir, path) = write_toml(
-            r#"[log.loki]
-enabled = true
-url = "http://loki:3100"
-basic_auth_user = "u"
-basic_auth_password = "p""#,
-        );
+        let (_dir, path) = write_toml("[log.jsonl]\nenabled = true\n");
         let config = ConfigApp::new(Some(&path)).unwrap();
-        assert_eq!(config.log.loki.basic_auth_user.as_deref(), Some("u"));
-        assert_eq!(config.log.loki.basic_auth_password.as_deref(), Some("p"));
+        assert!(config.log.jsonl.enabled, "unexpected: {config:?}");
     }
 
     #[test]
@@ -1311,7 +1408,7 @@ cors_allow_credentials = true
         assert!(known.contains("security.dlp.enabled"));
         assert!(known.contains("proxy.forward_response_headers"));
 
-        let named: Vec<String> = env(&[
+        let mut named: Vec<String> = env(&[
             ("AIT_SERVER__PORT", "1"),
             ("AIT_SERVER_PORT", "1"),
             ("AIT_SERVER__NOSUCH", "1"),
@@ -1320,6 +1417,7 @@ cors_allow_credentials = true
         .filter(|name| env_override_path(name).is_some_and(|path| !known.contains(&path)))
         .cloned()
         .collect();
+        named.sort();
         assert_eq!(named, vec!["AIT_SERVER_PORT", "AIT_SERVER__NOSUCH"]);
     }
 

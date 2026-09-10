@@ -150,6 +150,7 @@ pub fn attach_save_effect<T, A>(
     edit_field: Option<Field<T>>,
     store_items: impl Write<Value = Vec<T>> + 'static,
     form_error: RwSignal<String>,
+    on_refetch: impl Fn() + 'static + Clone,
     on_success: impl Fn() + 'static + Clone,
 ) where
     T: PatchField + Clone + 'static,
@@ -170,19 +171,26 @@ pub fn attach_save_effect<T, A>(
                 consumed.set(true);
                 if let Some(field) = edit_field {
                     // A concurrent refetch can re-patch the keyed store and
-                    // dispose the Field; patch best-effort and still surface
-                    // success so the toast and modal close fire.
+                    // dispose the Field; patch best-effort, otherwise reload
+                    // so the row the user just changed is not left stale.
                     if !field.is_disposed() {
                         field.patch(model);
+                    } else {
+                        on_refetch();
                     }
                 } else if let Some(mut items) = store_items.try_write() {
                     items.push(model);
+                } else {
+                    on_refetch();
                 }
                 (on_success)();
             }
             Some(Err(e)) => {
                 consumed.set(true);
                 form_error.set(e);
+                // The write may still have landed server-side, so let the
+                // server decide what the list contains.
+                on_refetch();
             }
             None => {}
         }

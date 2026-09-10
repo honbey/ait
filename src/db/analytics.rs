@@ -52,31 +52,28 @@ impl std::error::Error for AnalyticsError {}
 
 impl AnalyticsError {
     pub fn into_response(self) -> (axum::http::StatusCode, axum::Json<crate::error::AitError>) {
-        // A full queue is 429, not 503: the service is healthy, it has no room
-        // for another scan right now, and the caller is expected to retry.
-        // `Retry-After` belongs on it, but this returns a tuple so the
-        // handlers can keep one error type; adding the header means widening
-        // every analytics handler's return type.
-        let (status, kind) = match self {
-            AnalyticsError::Busy => (
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                "too_many_requests",
-            ),
-            _ => (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
-            ),
-        };
-        (
-            status,
-            axum::Json(crate::error::AitError {
-                message: self.to_string(),
-                code: status.as_u16(),
-                r#type: kind.to_string(),
-                detail: None,
-                request_id: None,
-            }),
+        // One status for every failure here, and it is the one `acquire_gate`
+        // already returns for a saturated gate: both mean "no capacity for
+        // this right now, retry", and a caller should not have to tell local
+        // saturation apart to know that.
+        //
+        // A full queue used to be 429. That status claims the caller is being
+        // rate limited - send less and it clears - and nothing here counts
+        // requests per client: the queue is full because the DuckDB workers
+        // are busy. Agreeing on 503 also puts these answers under the
+        // `Retry-After` layer in `main`, which only stamps 503, so a refused
+        // query now says when to come back instead of just "not now".
+        //
+        // Through `AitError::status` and `into_response` rather than a struct
+        // literal: that is where the in-flight request id is stamped in, and
+        // these are the only admin errors the console cannot correlate without
+        // it.
+        crate::error::AitError::status(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            self.to_string(),
         )
+        .into_response()
     }
 }
 
@@ -168,7 +165,7 @@ fn queue_send_error(error: mpsc::TrySendError<QueuedRequest>) -> AnalyticsError 
     match error {
         mpsc::TrySendError::Full(_) => {
             // A load signal, not a fault. The dashboard polls several of
-            // these at once and retries on 429, so warning per refusal turns
+            // these at once and retries on 503, so warning per refusal turns
             // one busy stretch into a wall of identical lines.
             debug!("[analytics] queue full, request refused");
             AnalyticsError::Busy
@@ -652,7 +649,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_request_is_reported_as_busy_and_429() {
+    async fn a_refused_request_is_reported_as_busy_and_503() {
         let dir = tempfile::TempDir::new().unwrap();
         let conn = Connection::open(dir.path().join("analytics.duckdb")).unwrap();
         create_schema(&conn).unwrap();
@@ -669,8 +666,27 @@ mod tests {
         );
 
         let (status, body) = error.into_response();
-        assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(body.0.code, 429);
+        // Same status `acquire_gate` gives a saturated gate: one "retry later"
+        // answer, and the `Retry-After` layer in `main` covers both.
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.0.code, 503);
+    }
+
+    #[tokio::test]
+    async fn an_error_response_carries_the_in_flight_request_id() {
+        // The console correlates a 503 from /api/stats and
+        // /api/data/proxy-log by this id, so it must survive being built
+        // outside `error.rs`.
+        let (status, body) = crate::error::REQUEST_ID
+            .scope("req-7".to_string(), async {
+                AnalyticsError::Busy.into_response()
+            })
+            .await;
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.0.request_id.as_deref(), Some("req-7"));
+
+        let json = serde_json::to_value(&body.0).unwrap();
+        assert_eq!(json["request_id"], "req-7");
     }
 
     #[test]

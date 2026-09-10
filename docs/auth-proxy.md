@@ -45,6 +45,11 @@ server {
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+
+        # 必须 >= proxy.sse_max_duration_secs（默认 1800）。
+        # nginx 默认 60s，不显式配置的话 SSE 回答会在 60s 被掐断，
+        # 客户端表现为"流式回答说到一半就没了"且收不到任何错误事件。
+        proxy_read_timeout 1800s;
         proxy_buffering off;
     }
 
@@ -52,6 +57,16 @@ server {
     location /health {
         proxy_pass http://ait_backend;
         proxy_set_header Host $host;
+
+        # 15s 只在 health_detail = true 且缓存过期时才会被碰到：命中缓存的请求毫秒级返回，未能发起探测的请求
+        # 最多等 2s 就拿到 200 {"status":"degraded"}。例外只有真正去跑探测的那一个请求，且分两种情况：
+        #   - 探测最终返回（数据库只是慢）——它可能超过 15s 变成 504，每个 health_cache_secs 窗口至多一次；
+        #   - 探测卡死（IO 挂死，busy_timeout 管不到）——整个进程生命周期只有这一次，之后 in-flight 标记拦住
+        #     所有后续探测，日志里有且只有一条 warn 说明原因，/health 从此全是瞬时返回的 200 degraded。
+        # 504 也是合格的不健康信号，但它是「实例看起来宕机」，而不是 Ait 自己的「降级」。
+        # 想看到 Ait 的 200 degraded 而不是 504：把这个值提到 35s，覆盖 run_blocking 的 30s 截止。
+        # 若拿它做 liveness 且不想因为数据库卡顿重启实例：保持 server.health_detail = false（默认值，不碰数据库）。
+        proxy_read_timeout 15s;
     }
 
     # ── Authelia 验证子请求（internal，外部不可直接访问）──
@@ -86,6 +101,14 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         # Ait 读取此 header 识别管理用户身份
         proxy_set_header Remote-User       $user;
+
+        # 必须大于 Ait 的 admin 上限（ADMIN_TIMEOUT_SECS，当前 45s）。
+        # 这一层覆盖控制台的 /api/* 请求：低于 45s 时 nginx 会先于 Ait 的
+        # 超时层给出 504，控制台就又回到"一个解释不了的失败"—— 而 Ait 那个
+        # 带 request_id 的 408 是专门为了让失败可解释才存在的。
+        # 注意不要为此单独建一个 location /api/：那样会绕过 auth_request，
+        # /api/* 的管理接口就只能靠 Ait 自身保护了（它并不做这部分鉴权）。
+        proxy_read_timeout 60s;
     }
 
     # ── Authelia 登录页面（401 时重定向）──

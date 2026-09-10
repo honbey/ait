@@ -47,8 +47,10 @@ cp config/ait.toml.example config/ait.toml
 host = "127.0.0.1"
 port = 8000
 health_detail = false
+health_cache_secs = 30
 cache_cleanup_interval_secs = 300
 cache_max_entries = 1000
+header_read_timeout_secs = 30
 graceful_timeout_secs = 10
 trusted_proxies = ["127.0.0.1", "::1"]
 trusted_proxy_hops = 1
@@ -142,6 +144,16 @@ ait -c /path/to/config.toml
 - **其他路径**（`/`、`/console/*`、`/api/*`）：由 Authelia 强制双因素鉴权。
 
 详细配置见 [docs/auth-proxy.md](docs/auth-proxy.md)。
+
+### 数据库文件即凭据
+
+`database.path` 指向的 SQLite 文件里，上游 provider 的 API Key 是**明文**存储的——代理要用它签名上游请求，无法只存哈希。因此该文件要按密钥来保管：
+
+- 文件权限收紧到只有运行 Ait 的用户可读（WAL 模式下同目录还会出现 `-wal` 与 `-shm` 两个文件，一并处理）；
+- 不要提交进版本库，备份要加密；
+- 管理接口已不再返回明文 key（`GET /api/providers/{id}/api-key` 自 v0.2.1 起移除），但能读该文件的人等同于拿到全部上游凭证。
+
+日志库同理：`proxy_log` 里记录的是请求元数据与错误信息，不含上游密钥，但会包含模型名、Key 名称、客户端 IP 与延迟。
 
 ## Web 管理界面
 

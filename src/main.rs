@@ -5,7 +5,11 @@ mod db;
 mod dlp;
 mod error;
 use crate::db::LogManager;
-use crate::error::not_found;
+use crate::error::{AitError, not_found};
+// Owned by `config` rather than here: validation rejects deadlines that leave
+// this ceiling no headroom, and the validation layer depending on the
+// composition root would be the wrong way round.
+use crate::config::ADMIN_TIMEOUT_SECS;
 mod handlers;
 mod middleware;
 mod providers;
@@ -20,13 +24,17 @@ mod test_utils;
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{Router, delete, get, post, put};
+use hyper::server::conn::http1::Builder as ConnectionBuilder;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::signal::unix::SignalKind;
-use tower_http::compression::CompressionLayer;
+use tower::Service;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::timeout::TimeoutLayer;
@@ -120,17 +128,11 @@ async fn run(config: config::ConfigApp) {
             std::process::exit(1);
         });
 
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown({
-        let token = shutdown_token.clone();
-        async move {
-            token.cancelled().await;
-        }
-    })
-    .into_future();
+    let header_read_timeout = match config.server.header_read_timeout_secs {
+        0 => None,
+        secs => Some(Duration::from_secs(secs)),
+    };
+    let server = serve_http(listener, app, shutdown_token.clone(), header_read_timeout);
 
     tokio::pin!(server);
 
@@ -179,6 +181,92 @@ async fn run(config: config::ConfigApp) {
     }
 
     shutdown_logging(&log_manager).await;
+}
+
+/// Accept connections until `shutdown` is cancelled, then wait for them.
+///
+/// This mirrors `axum::serve` instead of calling it because the connection
+/// builder has to be reachable: `axum::serve` constructs its own internally
+/// and exposes no way to set `header_read_timeout`, the only bound on how
+/// long a client may take to send a request head. Everything else here - the
+/// make-service call, the graceful drain - is what `axum::serve` does.
+///
+/// HTTP/1 only, matching what `axum::serve` served before: it is built
+/// without the `http2` feature, so hyper-util's auto builder rejected an H2
+/// preface. Keeping it that way is not just conservatism - `header_read_timeout`
+/// is an HTTP/1 setting, so serving h2c would reopen the gap this function
+/// exists to close.
+///
+/// `None` leaves the read unbounded, which is the configuration default's
+/// opposite and only reachable by setting the timeout to 0.
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: tokio_util::sync::CancellationToken,
+    header_read_timeout: Option<Duration>,
+) -> std::io::Result<()> {
+    let mut make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+    let mut builder = ConnectionBuilder::new();
+    // hyper panics at runtime if a read timeout is set without a timer.
+    builder.timer(TokioTimer::new());
+    builder.header_read_timeout(header_read_timeout);
+    let graceful = GracefulShutdown::new();
+
+    loop {
+        let (stream, remote_addr) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(pair) => pair,
+                // A transient error must not take the listener down with it,
+                // but retrying one is not free either: `accept` returns a
+                // persistent error synchronously and leaves the socket ready,
+                // so under fd exhaustion - exactly what a connection flood
+                // produces - an immediate retry spins a core and floods the
+                // log. Only the errors that mean "this connection is gone"
+                // are cheap enough to retry at once.
+                Err(e) => {
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        tracing::error!("Failed to accept a connection: {}", e);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    continue;
+                }
+            },
+            _ = shutdown.cancelled() => break,
+        };
+
+        // Both error types are `Infallible`, so neither arm can be written.
+        // Driving `poll_ready` is the Tower contract even though this
+        // make-service is unconditionally ready.
+        std::future::poll_fn(|cx| Service::<SocketAddr>::poll_ready(&mut make_service, cx))
+            .await
+            .unwrap_or_else(|e| match e {});
+        let tower_service = make_service
+            .call(remote_addr)
+            .await
+            .unwrap_or_else(|e| match e {});
+        // Not the `_with_upgrades` variant: nothing here takes an upgrade, and
+        // that variant is the one that sniffs for an H2 preface.
+        let conn = builder.serve_connection(
+            TokioIo::new(stream),
+            TowerToHyperService::new(tower_service),
+        );
+        let conn = graceful.watch(conn);
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::trace!("failed to serve a connection: {e:#}");
+            }
+        });
+    }
+
+    // Signals every watched connection to finish and waits for them. The
+    // caller has already bounded this with `graceful_timeout_secs`.
+    graceful.shutdown().await;
+    Ok(())
 }
 
 /// Flush and join the log workers without stalling the runtime.
@@ -232,7 +320,18 @@ fn init_logging(cfg: &config::LogConfig) {
     let filter = format!("info,ait={},axum={}", cfg.level, cfg.axum);
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| filter.into())
+                // The JSON lines are a mirror of the request log, not
+                // diagnostics. They are gated by `log.jsonl.enabled` and by
+                // nothing else, so a level aimed at quieting noise - or a
+                // stray RUST_LOG - cannot quietly turn the mirror off while
+                // the setting still says it is on.
+                .add_directive(
+                    format!("{}=info", crate::db::jsonl::JSONL_TARGET)
+                        .parse()
+                        .expect("a fixed target at a fixed level always parses"),
+                ),
         )
         .init();
 }
@@ -274,6 +373,8 @@ fn cors_layer(allowed_origins: &[String], allow_credentials: bool) -> CorsLayer 
         // so reaching this branch means credentials are off. Reflecting the
         // request Origin while allowing credentials would let any site read
         // authenticated responses, hence the hard failure at startup.
+        //
+        // Only ever applied to the /v1 nest: see `admin_cors_layer`.
         return CorsLayer::permissive()
             .allow_methods(methods)
             .allow_headers(headers)
@@ -297,18 +398,49 @@ fn cors_layer(allowed_origins: &[String], allow_credentials: bool) -> CorsLayer 
         .max_age(CORS_MAX_AGE)
 }
 
+/// CORS for everything that is not the `/v1` proxy.
+///
+/// `/api/*` is unauthenticated by design - authentication is delegated to a
+/// reverse proxy - so `*` there is not a convenience but a hole: any page
+/// could read the admin API, and `POST /api/api-keys` answers with the raw
+/// key, so it could mint a working gateway credential as well. `*` is
+/// therefore downgraded to "no origin" here, which denies every cross-origin
+/// request, while `/v1` - API-key authenticated - keeps the permissive layer.
+fn admin_cors_layer(allowed_origins: &[String], allow_credentials: bool) -> CorsLayer {
+    if allowed_origins.iter().any(|o| o == "*") {
+        return cors_layer(&[], allow_credentials);
+    }
+    cors_layer(allowed_origins, allow_credentials)
+}
+
 /// Admin API payloads are small (provider / model / api-key metadata). Cap the
 /// body so an oversized POST is rejected instead of being buffered in full;
 /// the limit is checked inside the access-log layer so a 413 is still audited.
 const ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
 
-/// Ceiling on an admin request.
+/// Give the 408 [`TimeoutLayer`] produces the standard error body.
 ///
-/// Every admin path is bounded underneath - `run_blocking` gives up after 30s,
-/// the DuckDB workers after `analytics_timeout_secs` - so this only fires when
-/// something is stuck despite those. Without it the request would wait for the
-/// client to give up instead of answering.
-const ADMIN_TIMEOUT_SECS: u64 = 60;
+/// That layer answers with a status and no body, so the console had nothing to
+/// show but a bare "HTTP 408" and no `request_id` to correlate it with - the
+/// one failure a user is most likely to report back. No admin handler answers
+/// 408 on its own (every 408 in the codebase comes from the proxy path), so a
+/// 408 arriving here is always a timeout.
+///
+/// Outside the timeout layer so it sees the response, and inside access_log so
+/// the id that middleware stamps is the one this body carries.
+async fn request_timeout_body(req: Request, next: Next) -> Response {
+    let resp = next.run(req).await;
+    if resp.status() != StatusCode::REQUEST_TIMEOUT {
+        return resp;
+    }
+    let (status, body) = AitError::status(
+        StatusCode::REQUEST_TIMEOUT,
+        "timeout_error",
+        "request timed out",
+    )
+    .into_response();
+    (status, body).into_response()
+}
 
 /// Whether `path` names a file Trunk hashed, and so one whose content can
 /// never change under that URL.
@@ -421,6 +553,18 @@ fn frontend_dist_dir() -> PathBuf {
 }
 
 fn build_app(state: app::AppState) -> Router {
+    // Scoped per branch rather than applied to the whole router: one outer
+    // layer would hand `/api` the same `*` as `/v1`, and it would answer every
+    // preflight itself, before the branch the request belongs to is reached.
+    let proxy_cors = cors_layer(
+        &state.config.security.cors_allowed_origins,
+        state.config.security.cors_allow_credentials,
+    );
+    let admin_cors = admin_cors_layer(
+        &state.config.security.cors_allowed_origins,
+        state.config.security.cors_allow_credentials,
+    );
+
     // Admin API routes. Web-admin authentication is delegated to a reverse
     // proxy (e.g. nginx + Authelia); Ait does not authenticate these routes.
     let admin_api = Router::new()
@@ -440,8 +584,8 @@ fn build_app(state: app::AppState) -> Router {
         // API key management (global)
         .route("/api-keys", get(list_api_keys))
         .route("/api-keys", post(create_api_key))
-        .route("/api-keys/{key}", put(update_api_key))
-        .route("/api-keys/{key}", delete(delete_api_key))
+        .route("/api-keys/{id}", put(update_api_key))
+        .route("/api-keys/{id}", delete(delete_api_key))
         // Overview statistics
         .route("/stats", get(overview_stats))
         // Analytics
@@ -461,16 +605,20 @@ fn build_app(state: app::AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(ADMIN_TIMEOUT_SECS),
         ))
+        .layer(axum::middleware::from_fn(request_timeout_body))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             access_log_middleware,
         ))
-        // Admin JSON responses only; /v1 is excluded so SSE streams and
-        // upstream-encoded bodies are never re-compressed.
-        .layer(CompressionLayer::new());
+        // Outermost so a preflight never reaches the handler chain, and
+        // never permissive: see `admin_cors_layer`.
+        .layer(admin_cors.clone());
 
-    // Health check (no auth required)
-    let health_route = Router::new().route("/health", get(health));
+    // Health check (no auth required). Same CORS as the admin API: it is
+    // unauthenticated, so it must never be permissive either.
+    let health_route = Router::new()
+        .route("/health", get(health))
+        .layer(admin_cors);
 
     // OpenAI-compatible proxy routes — nested under /v1 so unmatched paths return 404
     let proxy_api_v1 = Router::new()
@@ -496,7 +644,11 @@ fn build_app(state: app::AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             access_log_middleware,
-        ));
+        ))
+        // Outermost, and outside auth: a preflight carries no credentials, so
+        // it must be answered before the key check. Permissive is safe here -
+        // every route in this nest requires a gateway API key.
+        .layer(proxy_cors);
 
     // Serve frontend static files
     let dist = frontend_dist_dir();
@@ -506,10 +658,6 @@ fn build_app(state: app::AppState) -> Router {
         .fallback(ServeFile::new(dist.join("index.html")));
 
     let trace_level = parse_level(&state.config.log.tower_http_trace);
-    let cors = cors_layer(
-        &state.config.security.cors_allowed_origins,
-        state.config.security.cors_allow_credentials,
-    );
 
     Router::new()
         .nest_service("/static", frontend_root)
@@ -522,7 +670,6 @@ fn build_app(state: app::AppState) -> Router {
         // it and do not care about this header.
         .layer(axum::middleware::from_fn(bundle_cache_control))
         .layer(axum::middleware::from_fn(retry_after_on_unavailable))
-        .layer(cors)
         .layer(TraceLayer::new_for_http().on_response(DefaultOnResponse::new().level(trace_level)))
 }
 
@@ -532,6 +679,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
     use axum::http::{Method, Request, StatusCode};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -568,13 +716,42 @@ mod tests {
         // A request can legitimately spend the gate wait and then a full
         // blocking call, so the ceiling has to outlast both. Set below that
         // and healthy admin requests start answering 408 - which is the
-        // regression worth pinning, since waiting 60s to observe an actual
-        // timeout is not something a unit test should do.
+        // regression worth pinning, since waiting out the ceiling to observe an
+        // actual timeout is not something a unit test should do.
         assert!(
             Duration::from_secs(ADMIN_TIMEOUT_SECS)
                 > crate::app::GATE_ACQUIRE_TIMEOUT + crate::blocking::BLOCKING_TIMEOUT,
             "the admin ceiling must outlast the steps it is meant to bound"
         );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_admin_request_answers_with_the_error_body() {
+        // The layer is exercised through a handler that answers 408 rather than
+        // by waiting out ADMIN_TIMEOUT_SECS: in production the only 408 on this
+        // router is the one TimeoutLayer produces, so the conversion is what
+        // matters here.
+        let router = Router::new()
+            .route("/slow", get(|| async { StatusCode::REQUEST_TIMEOUT }))
+            .layer(axum::middleware::from_fn(request_timeout_body));
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/slow")
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::error::REQUEST_ID
+            .scope("req-9".to_string(), router.oneshot(request))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], 408);
+        assert_eq!(json["type"], "timeout_error");
+        assert_eq!(json["request_id"], "req-9");
     }
 
     #[test]
@@ -673,6 +850,110 @@ mod tests {
             get_with_origin(&router, "https://app.example.com")
                 .await
                 .is_some()
+        );
+    }
+
+    /// The router as built by `main`, with the given CORS allow-list.
+    ///
+    /// The temp dir guard comes back too: the test database lives inside it,
+    /// so dropping it here would delete the directory while the router still
+    /// points at it.
+    fn app_with_cors_origins(origins: &[&str]) -> (Router, tempfile::TempDir) {
+        let (mut state, dir) = crate::test_utils::create_test_state();
+        Arc::make_mut(&mut state.config)
+            .security
+            .cors_allowed_origins = origins.iter().map(|o| o.to_string()).collect();
+        (build_app(state), dir)
+    }
+
+    async fn get_at_with_origin(router: &Router, uri: &str, origin: &str) -> Option<String> {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        response
+            .headers()
+            .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    }
+
+    /// Send a preflight and return the `Allow-Origin` it was answered with.
+    async fn preflight_allow_origin(router: &Router, uri: &str, origin: &str) -> Option<String> {
+        let request = Request::builder()
+            .method(Method::OPTIONS)
+            .uri(uri)
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        response
+            .headers()
+            .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    }
+
+    #[tokio::test]
+    async fn wildcard_cors_does_not_reach_the_unauthenticated_admin_api() {
+        // `/api/*` needs no credential, so `Access-Control-Allow-Origin: *`
+        // would let any page read it - and `POST /api/api-keys` answers with
+        // the raw key, so it could mint a gateway credential too. That call
+        // is preflighted, so the preflight is what has to be refused.
+        let (router, _dir) = app_with_cors_origins(&["*"]);
+        assert!(
+            get_at_with_origin(&router, "/api/providers", "https://evil.example.com")
+                .await
+                .is_none(),
+            "the admin API must not be readable cross-origin"
+        );
+        assert!(
+            preflight_allow_origin(&router, "/api/api-keys", "https://evil.example.com")
+                .await
+                .is_none(),
+            "a preflight for a cross-origin write must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn wildcard_cors_still_applies_to_the_proxy_api() {
+        // Every route under /v1 requires a gateway API key, so reflecting any
+        // origin costs nothing there - this stays permissive even though the
+        // /v1 request below is rejected for having no key.
+        let (router, _dir) = app_with_cors_origins(&["*"]);
+        assert_eq!(
+            get_at_with_origin(&router, "/v1/models", "https://evil.example.com")
+                .await
+                .as_deref(),
+            Some("*")
+        );
+        assert_eq!(
+            preflight_allow_origin(&router, "/v1/chat/completions", "https://app.example.com")
+                .await
+                .as_deref(),
+            Some("*"),
+            "scoping CORS to /v1 must not break its preflight"
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_listed_origin_still_works_on_the_admin_api() {
+        let (router, _dir) = app_with_cors_origins(&["https://app.example.com"]);
+        assert_eq!(
+            get_at_with_origin(&router, "/api/providers", "https://app.example.com")
+                .await
+                .as_deref(),
+            Some("https://app.example.com")
+        );
+        assert!(
+            get_at_with_origin(&router, "/api/providers", "https://other.example.com")
+                .await
+                .is_none()
         );
     }
 

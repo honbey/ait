@@ -10,16 +10,27 @@ use crate::components::use_page_title;
 use crate::time_utils::{clamp_range, date_str_to_ts, midnight_ts, now_timestamp, ts_to_date_str};
 use crate::{t, tr};
 
+/// Local midnight of the day `ts` falls in, as an epoch second.
+///
+/// `scratch` is reused across the whole pass: these helpers walk a year of
+/// days at a time, and building two `Date`s per bucket made that the most
+/// expensive part of rendering a chart. It is left holding whatever the last
+/// call set, so callers must not read it.
+fn local_midnight(ts: i64, scratch: &js_sys::Date) -> i64 {
+    scratch.set_time((ts as f64) * 1000.0);
+    // js_sys has no combined setHours(h, m, s, ms), so it is four calls.
+    scratch.set_hours(0);
+    scratch.set_minutes(0);
+    scratch.set_seconds(0);
+    scratch.set_milliseconds(0);
+    (scratch.get_time() / 1000.0) as i64
+}
+
 fn aggregate_daily(buckets: &[BucketEntry]) -> Vec<BucketEntry> {
+    let scratch = js_sys::Date::new(&0.0_f64.into());
     let mut daily: Vec<BucketEntry> = Vec::new();
     for b in buckets {
-        let d = js_sys::Date::new(&((b.timestamp as f64) * 1000.0).into());
-        let day = js_sys::Date::new_with_year_month_day(
-            d.get_full_year(),
-            d.get_month() as i32,
-            d.get_date() as i32,
-        );
-        let day_ts = (day.get_time() / 1000.0) as i64;
+        let day_ts = local_midnight(b.timestamp, &scratch);
         if let Some(last) = daily.last_mut()
             && (last.timestamp - day_ts).abs() < 1
         {
@@ -37,14 +48,16 @@ fn aggregate_daily(buckets: &[BucketEntry]) -> Vec<BucketEntry> {
 /// Advances `cur` to the next local midnight. Uses the calendar date rather
 /// than a fixed 86400s step so DST days (23h/25h) stay aligned with
 /// `aggregate_daily`'s local-midnight bucket keys.
-fn next_local_midnight(cur: i64) -> i64 {
-    let d = js_sys::Date::new(&((cur as f64) * 1000.0).into());
-    let next = js_sys::Date::new_with_year_month_day(
-        d.get_full_year(),
-        d.get_month() as i32,
-        d.get_date() as i32 + 1,
-    );
-    (next.get_time() / 1000.0) as i64
+fn next_local_midnight(cur: i64, scratch: &js_sys::Date) -> i64 {
+    scratch.set_time((cur as f64) * 1000.0);
+    // `set_date` rolls over months on its own, the way
+    // `new_with_year_month_day` did.
+    scratch.set_date(scratch.get_date() + 1);
+    scratch.set_hours(0);
+    scratch.set_minutes(0);
+    scratch.set_seconds(0);
+    scratch.set_milliseconds(0);
+    (scratch.get_time() / 1000.0) as i64
 }
 
 /// Upper bound on filled day buckets. A start date typed far in the past
@@ -54,20 +67,9 @@ fn next_local_midnight(cur: i64) -> i64 {
 const MAX_FILLED_DAYS: usize = 1000;
 
 fn fill_daily_range(daily: &[BucketEntry], start_ts: i64, end_ts: i64) -> Vec<BucketEntry> {
-    let sd = js_sys::Date::new(&((start_ts as f64) * 1000.0).into());
-    let ed = js_sys::Date::new(&((end_ts as f64) * 1000.0).into());
-    let start_day = js_sys::Date::new_with_year_month_day(
-        sd.get_full_year(),
-        sd.get_month() as i32,
-        sd.get_date() as i32,
-    );
-    let end_day = js_sys::Date::new_with_year_month_day(
-        ed.get_full_year(),
-        ed.get_month() as i32,
-        ed.get_date() as i32,
-    );
-    let start_day_ts = (start_day.get_time() / 1000.0) as i64;
-    let end_day_ts = (end_day.get_time() / 1000.0) as i64;
+    let scratch = js_sys::Date::new(&0.0_f64.into());
+    let start_day_ts = local_midnight(start_ts, &scratch);
+    let end_day_ts = local_midnight(end_ts, &scratch);
 
     let span_days = ((end_day_ts - start_day_ts) / 86400).max(0) as usize + 1;
     if span_days > MAX_FILLED_DAYS {
@@ -87,7 +89,7 @@ fn fill_daily_range(daily: &[BucketEntry], start_ts: i64, end_ts: i64) -> Vec<Bu
                 count: 0,
             });
         }
-        cur = next_local_midnight(cur);
+        cur = next_local_midnight(cur, &scratch);
     }
     result
 }
@@ -213,11 +215,47 @@ pub fn Overview() -> impl IntoView {
     // Re-pull the range that is already applied.
     let refresh = move || apply_range(start_ts.get_untracked(), end_ts.get_untracked());
 
+    // One clone per update instead of one per consumer. `LocalResource::get()`
+    // deep-clones the payload - four Vecs and nine scalars - and there are
+    // seven consumers below, each of which used to take its own copy on every
+    // update. Sharing an `Arc` makes every later read copy a pointer.
+    // `new_with_compare` because `OverviewStats` is not `PartialEq`, and a
+    // reload of the resource always has to reach the memos below even when
+    // the numbers happen to repeat.
+    let loaded: Signal<Option<Result<std::sync::Arc<api::OverviewStats>, api::ApiError>>> =
+        Memo::new_with_compare(
+            move |_| overview_resource.get().map(|r| r.map(std::sync::Arc::new)),
+            |_, _| true,
+        )
+        .into();
+
+    // The server clamps the requested range to the retention window, which
+    // can be narrower than anything the picker allows. Mirror what it actually
+    // aggregated back into the inputs: otherwise the pickers and the charts
+    // describe different windows, and a refresh looks like it silently moved
+    // the dates. Safe to write here - the pull above keys off `applied`, not
+    // off these two signals, so this cannot trigger a refetch.
+    Effect::new(move |_| {
+        let Some(Ok(data)) = loaded.get() else {
+            return;
+        };
+        // Compared as dates, not instants. The server clamps the end to
+        // now + 3600, and that instant can land after local midnight - the
+        // picker only shows a date, so writing the instant back would move a
+        // 23:59 choice to the next day.
+        if ts_to_date_str(start_ts.get_untracked()) != ts_to_date_str(data.range_start) {
+            set_start_ts.set(data.range_start);
+        }
+        if ts_to_date_str(end_ts.get_untracked()) != ts_to_date_str(data.range_end) {
+            set_end_ts.set(data.range_end);
+        }
+    });
+
     // Daily buckets are computed once each and shared by the axis/line memos
-    // below; `fill_daily_range` walks every day (one JS Date per bucket), so
-    // doing it four times doubled that cost for no benefit.
+    // below; `fill_daily_range` walks every day, so doing it four times would
+    // quadruple that cost for no benefit.
     let daily_requests: Signal<Vec<BucketEntry>> = Memo::new(move |_| {
-        overview_resource
+        loaded
             .get()
             .and_then(|r| r.ok())
             .map(|data| {
@@ -232,7 +270,7 @@ pub fn Overview() -> impl IntoView {
     .into();
 
     let daily_tokens: Signal<Vec<BucketEntry>> = Memo::new(move |_| {
-        overview_resource
+        loaded
             .get()
             .and_then(|r| r.ok())
             .map(|data| {
@@ -285,7 +323,7 @@ pub fn Overview() -> impl IntoView {
     .into();
 
     let model_pie_data: Signal<Vec<PieData>> = Memo::new(move |_| {
-        overview_resource
+        loaded
             .get()
             .and_then(|r| r.ok())
             .map(|data| {
@@ -302,7 +340,7 @@ pub fn Overview() -> impl IntoView {
     .into();
 
     let token_pie_data: Signal<Vec<PieData>> = Memo::new(move |_| {
-        overview_resource
+        loaded
             .get()
             .and_then(|r| r.ok())
             .map(|data| {
@@ -318,10 +356,10 @@ pub fn Overview() -> impl IntoView {
     })
     .into();
 
-    let has_chart_data = Memo::new(move |_| matches!(overview_resource.get(), Some(Ok(_))));
+    let has_chart_data = Memo::new(move |_| loaded.get().is_some_and(|r| r.is_ok()));
 
     let content = move || {
-        match overview_resource.get() {
+        match loaded.get() {
             None => overview_skeleton().into_any(),
             Some(Err(e)) => {
                 view! {
@@ -384,7 +422,7 @@ pub fn Overview() -> impl IntoView {
     };
 
     let greeting = move || {
-        let user_name = overview_resource
+        let user_name = loaded
             .get()
             .and_then(|r| r.ok())
             .and_then(|data| data.username.clone())
@@ -496,20 +534,22 @@ pub fn Overview() -> impl IntoView {
                                 label=t!(ModelDistribution)
                             />
                         </div>
-                        <div style:display=move || {
-                            if left_tab.get() == 0 { "block" } else { "none" }
-                        }>
+                        // One chart at a time. Both used to stay mounted and
+                        // hidden with `display: none`, which kept four ECharts
+                        // instances and four ResizeObservers alive to show two
+                        // charts - and a hidden ECharts instance still polls.
+                        <Show
+                            when=move || left_tab.get() == 0
+                            fallback=move || {
+                                view! { <PieChart id="chart-left-pie" data=model_pie_data /> }
+                            }
+                        >
                             <LineChart
                                 id="chart-left-line"
                                 x_data=req_x_data
                                 series_list=req_series
                             />
-                        </div>
-                        <div style:display=move || {
-                            if left_tab.get() == 1 { "block" } else { "none" }
-                        }>
-                            <PieChart id="chart-left-pie" data=model_pie_data />
-                        </div>
+                        </Show>
                     </div>
                     <div class=format!("{} p-6", CLASS_CARD)>
                         <div class="flex items-center gap-2 mb-4">
@@ -530,20 +570,18 @@ pub fn Overview() -> impl IntoView {
                                 label=t!(TokenDistribution)
                             />
                         </div>
-                        <div style:display=move || {
-                            if right_tab.get() == 0 { "block" } else { "none" }
-                        }>
+                        <Show
+                            when=move || right_tab.get() == 0
+                            fallback=move || {
+                                view! { <PieChart id="chart-right-pie" data=token_pie_data /> }
+                            }
+                        >
                             <LineChart
                                 id="chart-right-line"
                                 x_data=tok_x_data
                                 series_list=tok_series
                             />
-                        </div>
-                        <div style:display=move || {
-                            if right_tab.get() == 1 { "block" } else { "none" }
-                        }>
-                            <PieChart id="chart-right-pie" data=token_pie_data />
-                        </div>
+                        </Show>
                     </div>
                 </div>
             </Show>

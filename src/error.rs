@@ -98,6 +98,22 @@ impl AitError {
         }
     }
 
+    /// An error with a status and type the named constructors do not cover.
+    ///
+    /// Callers outside this module must go through a constructor rather than
+    /// building the struct: `request_id` is stamped in by `into_response`, and
+    /// a struct literal would set it to `None` first - the id is then read as
+    /// "no request" and dropped from the body.
+    pub fn status(status: StatusCode, kind: &str, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: status.as_u16(),
+            r#type: kind.to_string(),
+            detail: None,
+            request_id: current_request_id(),
+        }
+    }
+
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self

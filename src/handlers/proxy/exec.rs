@@ -10,7 +10,7 @@ use axum::{
 use futures_util::StreamExt;
 use reqwest::Request;
 use tokio::time::sleep;
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 
 use crate::app::{AppState, collect_forwarded_headers};
 use crate::config::ConfigApp;
@@ -18,7 +18,7 @@ use crate::db::ProxyEvent;
 use crate::error::AitError;
 use crate::providers::UpstreamProvider;
 
-use super::guard::{ProxyLogGuard, UsageTokens, parse_upstream_request_id, parse_usage};
+use super::guard::{ProxyLogGuard, UsageTokens, parse_upstream_request_id, parse_usage_value};
 use super::sse::SseTransformStream;
 
 /// Upper bound on the buffer pre-sized from `Content-Length`.
@@ -114,6 +114,48 @@ async fn read_capped_body(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// The response to send the client, plus the usage the same payload reported.
+///
+/// Both come out of one parse: reading usage back off the serialized body meant
+/// a parse, a serialize and a parse again, so a body near
+/// `proxy.max_response_body_bytes` peaked at several times its own size.
+fn transform_and_read_usage(
+    upstream: &dyn UpstreamProvider,
+    bytes: &[u8],
+    model_name: &str,
+) -> (Vec<u8>, UsageTokens) {
+    // None means the body is not JSON: it goes back untouched, and there is no
+    // usage to read out of it.
+    let Some(value) = upstream.transform_value(bytes, model_name) else {
+        return (bytes.to_vec(), UsageTokens::default());
+    };
+    let usage = parse_usage_value(&value);
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec());
+    (body, usage)
+}
+
+/// Report an upstream error response, keeping its body out of the default log.
+///
+/// Upstreams routinely echo the request back in an error body, so the body
+/// carries the caller's prompt and whatever PII was in it. The client response
+/// and the request log's `error_message` both withhold it deliberately; warn is
+/// on by default, so it withholds it too, and only debug and trace carry
+/// content. Each level's arguments are evaluated only if that level is on, so
+/// the default path does not even decode the bytes.
+fn log_upstream_error_body(status: StatusCode, body: &[u8]) {
+    warn!("[proxy] upstream error {} ({} bytes)", status, body.len());
+    debug!(
+        "[proxy] upstream error {}: {}",
+        status,
+        truncate_detail(&String::from_utf8_lossy(body))
+    );
+    trace!(
+        "[proxy] upstream error {} body: {}",
+        status,
+        String::from_utf8_lossy(body)
+    );
 }
 
 /// Build a 502 error for upstream redirect responses.
@@ -225,10 +267,7 @@ pub(crate) async fn proxy_non_streamed(
     );
 
     if !status.is_success() {
-        let body_str = String::from_utf8_lossy(&bytes);
-        let truncated = truncate_detail(&body_str);
-        warn!("[proxy] upstream error {}: {}", status, truncated);
-        trace!("[proxy] upstream error {} body: {}", status, body_str);
+        log_upstream_error_body(status, &bytes);
         // Keep the upstream error body out of the client response; it may
         // contain internal paths or stack traces.  Only the status message
         // reaches the client, the body is recorded in the request log.
@@ -240,8 +279,7 @@ pub(crate) async fn proxy_non_streamed(
     }
 
     let body_size = bytes.len();
-    let body = upstream.transform_response(&bytes, model_name);
-    let usage = parse_usage(&body);
+    let (body, usage) = transform_and_read_usage(upstream.as_ref(), &bytes, model_name);
     Ok((
         (status, headers, body),
         usage,
@@ -341,10 +379,7 @@ pub(crate) async fn proxy_streamed(
         .await
         .map_err(|_| AitError::upstream_error(408, "upstream read timeout").into_response())?
         .unwrap_or_default();
-        let body = String::from_utf8_lossy(&body);
-        let truncated = truncate_detail(&body);
-        warn!("[proxy] upstream error {}: {}", status, truncated);
-        trace!("[proxy] upstream error {} body: {}", status, body);
+        log_upstream_error_body(status, &body);
         guard.event.error_message = Some(format!("upstream returned {}", status.as_u16()));
         guard.finalize(&UsageTokens::default(), &status.as_u16().to_string());
         return Err(AitError::upstream_error(
@@ -494,6 +529,91 @@ mod tests {
         headers.insert("content-length", "42".parse().unwrap());
         let collected = collect_forwarded_headers(&ForwardedHeaders::default(), &headers);
         assert!(collected.is_empty());
+    }
+
+    /// Collects the formatted log output of a block so a test can assert what a
+    /// given max level does and does not emit.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_logs(max_level: tracing::Level, emit: impl FnOnce()) -> String {
+        let sink = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_max_level(max_level)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        String::from_utf8(sink.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn upstream_error_body_is_withheld_at_warn_level() {
+        // Upstreams echo the request back, so this body carries the prompt.
+        let body = br#"{"error":{"message":"invalid messages[0].content: my-secret-prompt"}}"#;
+
+        let at_warn = capture_logs(tracing::Level::WARN, || {
+            log_upstream_error_body(StatusCode::BAD_REQUEST, body);
+        });
+        assert!(at_warn.contains("upstream error 400"), "{at_warn}");
+        assert!(
+            at_warn.contains(&format!("{} bytes", body.len())),
+            "{at_warn}"
+        );
+        assert!(!at_warn.contains("my-secret-prompt"), "{at_warn}");
+        assert!(!at_warn.contains("messages"), "{at_warn}");
+
+        let at_trace = capture_logs(tracing::Level::TRACE, || {
+            log_upstream_error_body(StatusCode::BAD_REQUEST, body);
+        });
+        assert!(at_trace.contains("my-secret-prompt"), "{at_trace}");
+    }
+
+    #[test]
+    fn transform_and_read_usage_returns_the_body_and_its_usage() {
+        let provider =
+            crate::providers::OpenAICompatProvider::new(crate::test_utils::test_provider_core());
+        let bytes = br#"{"usage":{"prompt_tokens":3,"completion_tokens":4}}"#;
+        let (body, usage) = transform_and_read_usage(&provider, bytes, "my-model");
+
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["model"], "my-model");
+        assert_eq!(val["system_fingerprint"], "ait-proxy");
+        assert_eq!(usage.prompt_tokens, Some(3));
+        assert_eq!(usage.completion_tokens, Some(4));
+        assert_eq!(usage.total_tokens, Some(7));
+    }
+
+    #[test]
+    fn transform_and_read_usage_passes_non_json_through_without_usage() {
+        let provider =
+            crate::providers::OpenAICompatProvider::new(crate::test_utils::test_provider_core());
+        let bytes = b"not json at all";
+        let (body, usage) = transform_and_read_usage(&provider, bytes, "my-model");
+
+        assert_eq!(body, bytes);
+        assert_eq!(usage.prompt_tokens, None);
+        assert_eq!(usage.total_tokens, None);
     }
 
     #[test]

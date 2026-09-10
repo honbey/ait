@@ -22,7 +22,7 @@ impl UpstreamProvider for LlamacppProvider {
         &self.core
     }
 
-    fn transform_response(&self, body: &[u8], model_name: &str) -> Vec<u8> {
+    fn transform_value(&self, body: &[u8], model_name: &str) -> Option<serde_json::Value> {
         transform_with(body, model_name, remove_timings)
     }
 }

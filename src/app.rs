@@ -16,11 +16,13 @@ use crate::providers::UpstreamProvider;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) type ModelCacheEntry = ((Model, Provider), Instant);
+// The provider is shared, not cloned: it carries the upstream API key, and
+// every cache hit on the proxy hot path would otherwise copy that credential.
+pub(crate) type ModelCacheEntry = ((Model, Arc<Provider>), Instant);
 type ProviderCacheEntry = (Arc<dyn UpstreamProvider>, Instant);
 
 /// Cache entries that know when they were written.
@@ -379,6 +381,42 @@ pub struct AppState {
     /// plain `Mutex` because the critical section is a clone or an assignment
     /// — it never waits on IO, so it cannot stall a worker thread.
     pub model_list_cache: Arc<std::sync::Mutex<Option<ModelListCache>>>,
+    /// Cached /health database probe as (taken_at, db_ok). A plain Mutex is
+    /// enough: the critical section reads or writes two words and never waits
+    /// on IO.
+    pub health_probe: Arc<std::sync::Mutex<Option<(Instant, bool)>>>,
+    /// Serializes the probe behind [`Self::health_probe`], and bounds how long
+    /// a caller waits to be the one that runs it.
+    ///
+    /// Not the same lock: that one guards two words, this one is held across a
+    /// database round trip, so it has to be async. Waiting is bounded by
+    /// `HEALTH_PROBE_WAIT` - see `db_is_reachable`.
+    ///
+    /// It bounds waiting, nothing else: it is released when `run_blocking`
+    /// gives up, and that stops the caller waiting, not the task. What outlives
+    /// it is tracked by [`Self::health_probe_inflight`].
+    pub health_probe_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Whether a probe is still running on its blocking thread.
+    ///
+    /// Distinct from holding [`Self::health_probe_lock`] because that is
+    /// released when `run_blocking`'s deadline expires while the task keeps
+    /// running, and a hung read of the database file is not bounded by
+    /// `busy_timeout` - that thread does not come back. Nor is the thread the
+    /// expensive part: `count_providers` holds a reader's `Mutex<Connection>`
+    /// for the duration, so a probe that never returns takes that reader out
+    /// of the pool permanently, and `reader_pool_size` defaults to four.
+    /// Cleared by the task itself, on its way out.
+    pub health_probe_inflight: Arc<AtomicBool>,
+    /// Whether the stranding behind [`Self::health_probe_inflight`] has been
+    /// reported in the log yet.
+    ///
+    /// Separate from that flag because they answer different questions: this
+    /// one exists purely to keep a permanently degraded `/health` from being
+    /// silent. Set when the stranded probe first turns a caller away, cleared
+    /// alongside the other when the task finally returns - so one stranding is
+    /// reported once, and the next one is reported again. Never cleared while
+    /// the thread is still gone.
+    pub health_probe_stranded: Arc<AtomicBool>,
     pub ssrf_dns_cache: Arc<DashMap<String, (Vec<IpAddr>, Instant)>>,
     /// Per `host:port` clients whose DNS is pinned to SSRF-verified IPs
     /// (see `ssrf::pinned_client`). Bounded by the configured provider hosts.
@@ -449,6 +487,32 @@ impl AppState {
              deploy a reverse proxy (e.g. nginx + Authelia) to protect it."
         );
 
+        // `*` is scoped to /v1 only (see `admin_cors_layer` in main): /api and
+        // /health deny every cross-origin request instead, so a console served
+        // from a different origin stops working with no server-side symptom.
+        if config
+            .security
+            .cors_allowed_origins
+            .iter()
+            .any(|o| o == "*")
+        {
+            tracing::warn!(
+                "cors_allowed_origins contains '*': /api and /health will deny all \
+                 cross-origin requests. List the console origin explicitly instead."
+            );
+        }
+
+        // The cleanup cutoff is `now - retention_days`, so 0 expires every row
+        // and the next pass empties the log table. Left valid rather than
+        // rejected - wiping the logs is a legitimate setting - but a config
+        // that loses all history is far more likely to be a typo.
+        if config.log.retention_days == 0 {
+            tracing::warn!(
+                "log.retention_days is 0: every cleanup pass deletes the whole log \
+                 table. Set a positive value unless that is intended."
+            );
+        }
+
         // Created up front so every background task can subscribe to it; the
         // same instance ends up in AppState at the end.
         let shutdown_token = CancellationToken::new();
@@ -485,6 +549,10 @@ impl AppState {
         let pinned_clients: Arc<DashMap<String, (reqwest::Client, Instant)>> =
             Arc::new(DashMap::new());
         let model_list_cache = Arc::new(std::sync::Mutex::new(None));
+        let health_probe = Arc::new(std::sync::Mutex::new(None));
+        let health_probe_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let health_probe_inflight = Arc::new(AtomicBool::new(false));
+        let health_probe_stranded = Arc::new(AtomicBool::new(false));
         let dlp = DlpScanner::new(&config.security.dlp).map_err(AppInitError::Dlp)?;
         let forwarded_headers = Arc::new(ForwardedHeaders::new(
             &config.proxy.forward_response_headers,
@@ -521,6 +589,10 @@ impl AppState {
             negative_model_cache,
             provider_cache,
             model_list_cache,
+            health_probe,
+            health_probe_lock,
+            health_probe_inflight,
+            health_probe_stranded,
             ssrf_dns_cache,
             pinned_clients,
             key_revision: Arc::new(AtomicU64::new(0)),
@@ -703,14 +775,14 @@ mod tests {
         Instant::now()
     }
 
-    fn test_entry() -> (Model, Provider) {
+    fn test_entry() -> (Model, Arc<Provider>) {
         (
             create_test_model("m", "p"),
-            create_test_provider(
+            Arc::new(create_test_provider(
                 "p",
                 crate::db::ProviderType::OpenAICompat,
                 "http://127.0.0.1:8080",
-            ),
+            )),
         )
     }
 
@@ -727,7 +799,7 @@ mod tests {
             "http://127.0.0.1:8080",
         );
         let model = create_test_model("m1", "p1");
-        model_cache.insert("m1".to_string(), ((model, provider), fresh()));
+        model_cache.insert("m1".to_string(), ((model, Arc::new(provider)), fresh()));
         provider_cache.insert("p1".to_string(), (mock_provider(), fresh()));
         ssrf_cache.insert(
             "host1".to_string(),
@@ -949,11 +1021,11 @@ mod tests {
             (
                 (
                     create_test_model("m", "p"),
-                    create_test_provider(
+                    Arc::new(create_test_provider(
                         "p",
                         crate::db::ProviderType::OpenAICompat,
                         "http://127.0.0.1:8080",
-                    ),
+                    )),
                 ),
                 stale(),
             ),
@@ -963,11 +1035,11 @@ mod tests {
             (
                 (
                     create_test_model("m2", "p"),
-                    create_test_provider(
+                    Arc::new(create_test_provider(
                         "p",
                         crate::db::ProviderType::OpenAICompat,
                         "http://127.0.0.1:8080",
-                    ),
+                    )),
                 ),
                 fresh(),
             ),
@@ -1031,11 +1103,11 @@ mod tests {
             (
                 (
                     create_test_model("m", "p"),
-                    create_test_provider(
+                    Arc::new(create_test_provider(
                         "p",
                         crate::db::ProviderType::OpenAICompat,
                         "http://127.0.0.1:8080",
-                    ),
+                    )),
                 ),
                 mid_old,
             ),
@@ -1184,6 +1256,71 @@ mod tests {
             result.is_err(),
             "assert_no_deadlock must report the held-guard deadlock"
         );
+    }
+
+    /// Collects the formatted log output of a block, so a startup warning can
+    /// be asserted rather than only read in a terminal.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_startup_warnings(config: ConfigApp) -> String {
+        let sink = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let state = AppState::new(config, 64).unwrap();
+            state.shutdown_token.cancel();
+        });
+        String::from_utf8(sink.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Returns the `TempDir` too: dropping it removes the DB files the config
+    /// points at.
+    fn startup_config(retention_days: u64) -> (ConfigApp, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_utils::test_config(
+            dir.path().join("test.db").to_str().unwrap(),
+            dir.path().join("test.duckdb").to_str().unwrap(),
+        );
+        config.log.retention_days = retention_days;
+        (config, dir)
+    }
+
+    #[tokio::test]
+    async fn zero_retention_days_warns_instead_of_failing() {
+        // 0 stays valid - wiping the logs on every pass is a real setting - but
+        // it has to be said, because the alternative is discovering it from an
+        // empty log table.
+        let (config, _dir) = startup_config(0);
+        let logs = capture_startup_warnings(config);
+        assert!(logs.contains("retention_days"), "{logs}");
+
+        let (config, _dir) = startup_config(30);
+        let logs = capture_startup_warnings(config);
+        assert!(!logs.contains("retention_days"), "{logs}");
     }
 
     #[tokio::test]

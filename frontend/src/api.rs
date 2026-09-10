@@ -14,21 +14,45 @@ thread_local! {
     static BASE_URL: OnceCell<String> = const { OnceCell::new() };
 }
 
-/// 30s cap for admin API requests. Streaming /v1 calls bypass this.
-const REQUEST_TIMEOUT_MS: u32 = 30_000;
+/// Cap for admin API reads.
+///
+/// Deliberately above the backend ceiling (45s), and therefore below the 60s
+/// `proxy_read_timeout` the reference deployment puts on `/api`
+/// (docs/auth-proxy.md): that 408 carries a `request_id`, while a client-side
+/// abort - or a reverse proxy answering 504 - is an opaque error the console
+/// can neither explain nor correlate. Writes are not capped at all.
+const READ_TIMEOUT_MS: u32 = 50_000;
 
-/// `AbortSignal.timeout` is unavailable on Safari < 16 and Firefox < 100, where
-/// calling it throws and would fail every request. Detect it once and degrade
-/// to no client-side timeout instead of breaking the whole console.
-fn timeout_signal() -> Option<web_sys::AbortSignal> {
-    let ctor = js_sys::Reflect::get(&js_sys::global(), &"AbortSignal".into()).ok()?;
-    let supported = js_sys::Reflect::get(&ctor, &"timeout".into())
-        .map(|value| !value.is_undefined())
-        .unwrap_or(false);
-    if !supported {
-        return None;
+/// A cap on one request: the signal handed to `fetch`, the timer that fires
+/// it, and the controller a group needs to cancel it earlier.
+///
+/// Built from an `AbortController` rather than `AbortSignal.timeout`: the
+/// latter is missing on Safari < 16 and Firefox < 100, where using it would
+/// either throw or leave every request unbounded.
+struct RequestCap {
+    signal: Option<web_sys::AbortSignal>,
+    controller: Option<web_sys::AbortController>,
+    /// Held for the life of the request: dropping a `Timeout` cancels it.
+    _timer: Option<Timeout>,
+}
+
+fn cap_request(ms: u32) -> RequestCap {
+    let Ok(controller) = web_sys::AbortController::new() else {
+        // Nothing to abort with, so the request runs uncapped. `fetch` still
+        // rejects on a transport failure.
+        return RequestCap {
+            signal: None,
+            controller: None,
+            _timer: None,
+        };
+    };
+    let signal = controller.signal();
+    let abort = controller.clone();
+    RequestCap {
+        signal: Some(signal),
+        controller: Some(controller),
+        _timer: Some(Timeout::new(ms, move || abort.abort())),
     }
-    Some(web_sys::AbortSignal::timeout_with_u32(REQUEST_TIMEOUT_MS))
 }
 
 struct CachedResponse {
@@ -176,39 +200,14 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Signal for a request that supersedes whatever `group` had in flight.
-///
-/// Paging or re-filtering a list fires one request per click, and the earlier
-/// ones are still running when the next starts. Their results are discarded on
-/// arrival anyway, so cancelling them frees the connection instead of letting
-/// them finish for nothing.
-///
-/// The timeout is a timer that aborts the same controller: a request needs
-/// both, and `AbortSignal.any` (which would combine them) is too new to rely
-/// on. The timer is returned so the caller can keep it alive.
-fn supersede(group: &'static str) -> (Option<web_sys::AbortSignal>, Option<Timeout>) {
-    let Ok(controller) = web_sys::AbortController::new() else {
-        return (timeout_signal(), None);
-    };
-    let signal = controller.signal();
-    let abort_on_timeout = controller.clone();
-    let timeout = Timeout::new(REQUEST_TIMEOUT_MS, move || abort_on_timeout.abort());
-    INFLIGHT.with(|map| {
-        if let Some(previous) = map.borrow_mut().insert(group, controller) {
-            previous.abort();
-        }
-    });
-    (Some(signal), Some(timeout))
-}
-
 /// Send a request and hand back the response, or the error the API reported.
 ///
-/// Every admin call shares the timeout, the JSON body, the 401 hook and the
+/// Every admin call shares the read cap, the JSON body, the 401 hook and the
 /// error-body parsing; repeating them per verb is how a verb ends up missing
 /// one of them.
 ///
-/// `group` names a series of requests that supersede one another; see
-/// [`supersede`].
+/// `group` names a series of reads that supersede one another; see
+/// [`cap_request`]. Writes are never grouped and never capped.
 async fn send(
     method: Method,
     path: &str,
@@ -224,15 +223,33 @@ async fn send_in_group(
     group: Option<&'static str>,
 ) -> Result<Response, ApiError> {
     let url = format!("{}/{}", get_base_url(), path);
-    // The timer is held for the whole request: dropping it cancels the
-    // timeout, so it has to outlive the await below.
-    let (signal, _timeout) = match group {
-        Some(group) => supersede(group),
-        None => (timeout_signal(), None),
+    // Reads are capped, and a read that names a group also cancels the one
+    // before it: paging or re-filtering fires a request per click and the
+    // earlier answers are discarded on arrival anyway. The cap lives in a
+    // binding because dropping it would cancel the timer.
+    //
+    // Writes get neither. Aborting one can leave it applied server-side with
+    // no way for the user to tell: create_api_key has no name uniqueness and
+    // shows the raw key once, so retrying after a lost response silently
+    // makes a second key. Uncapped is still bounded - fetch rejects on a
+    // transport failure and the server answers within its own 45s ceiling.
+    let cap = match method {
+        Method::GET => {
+            let cap = cap_request(READ_TIMEOUT_MS);
+            if let (Some(group), Some(controller)) = (group, cap.controller.clone()) {
+                INFLIGHT.with(|map| {
+                    if let Some(previous) = map.borrow_mut().insert(group, controller) {
+                        previous.abort();
+                    }
+                });
+            }
+            Some(cap)
+        }
+        _ => None,
     };
     let builder = RequestBuilder::new(&url)
         .method(method)
-        .abort_signal(signal.as_ref());
+        .abort_signal(cap.as_ref().and_then(|c| c.signal.as_ref()));
     let request = match body {
         Some(body) => builder
             .header("Content-Type", "application/json")
@@ -488,6 +505,21 @@ pub async fn create_model(
     .await
 }
 
+/// Percent-encode a value that is interpolated into a path segment.
+///
+/// Model names are stored verbatim and a space is legal in one, so the raw
+/// name cannot go into a URL path as-is. Worth being honest about the risk:
+/// space is the only character the backend's model-name rules admit that needs
+/// escaping, and browsers escape a literal space when they parse a path, so
+/// the previous code mostly worked by accident rather than by construction.
+/// `encodeURIComponent` also escapes `:`, which is harmless - axum
+/// percent-decodes path parameters, so `model:latest` still round-trips.
+fn encode_path_segment(value: &str) -> String {
+    js_sys::encode_uri_component(value)
+        .as_string()
+        .unwrap_or_else(|| value.to_string())
+}
+
 pub async fn update_model(
     name: &str,
     provider_id: &str,
@@ -495,7 +527,7 @@ pub async fn update_model(
     enabled: bool,
 ) -> Result<Model, ApiError> {
     api_put(
-        &format!("api/models/{}", name),
+        &format!("api/models/{}", encode_path_segment(name)),
         &serde_json::json!({
             "provider_id": provider_id,
             "upstream_model": upstream_model,
@@ -506,7 +538,7 @@ pub async fn update_model(
 }
 
 pub async fn delete_model(name: &str) -> Result<(), ApiError> {
-    api_delete(&format!("api/models/{}", name)).await
+    api_delete(&format!("api/models/{}", encode_path_segment(name))).await
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]

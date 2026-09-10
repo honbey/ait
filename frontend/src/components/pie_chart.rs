@@ -10,7 +10,7 @@ pub struct PieData {
     pub value: f64,
 }
 
-fn build_pie_option(data: &[PieData], dark: bool) -> JsValue {
+fn build_pie_option(data: &[PieData], dark: bool) -> Option<JsValue> {
     let data_json: Vec<serde_json::Value> = data
         .iter()
         .map(|d| {
@@ -64,9 +64,15 @@ fn build_pie_option(data: &[PieData], dark: bool) -> JsValue {
         }],
     });
 
-    option
-        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
-        .unwrap()
+    // Same reasoning as `build_line_option`: skip the update instead of
+    // panicking inside the Effect.
+    match option.serialize(&serde_wasm_bindgen::Serializer::json_compatible()) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            leptos::logging::warn!("could not serialize pie chart option: {:?}", e);
+            None
+        }
+    }
 }
 
 #[component]
@@ -82,7 +88,9 @@ pub fn PieChart(id: &'static str, data: Signal<Vec<PieData>>) -> impl IntoView {
             return;
         };
         let dark = dark.map(|d| d.get()).unwrap_or(false);
-        let option = build_pie_option(&data.get(), dark);
+        let Some(option) = build_pie_option(&data.get(), dark) else {
+            return;
+        };
         c.set_option(&option);
     });
 

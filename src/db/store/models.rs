@@ -154,7 +154,7 @@ impl Database {
     pub fn list_models(&self) -> Result<Vec<Model>, DbError> {
         let conn = self.lock_reader();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, name, provider_id, upstream_model, enabled, created_at, updated_at
                  FROM models ORDER BY name",
             )

@@ -52,8 +52,12 @@ fn PaginationBar(
 
     let on_per_page_change = move |ev: leptos::ev::Event| {
         if let Ok(p) = event_target_value(&ev).parse::<u64>() {
-            per_page.set(p);
-            page.set(1);
+            // Batched: two separate writes made the resource fetch twice and
+            // relied on the second request aborting the first.
+            batch(|| {
+                per_page.set(p);
+                page.set(1);
+            });
         }
     };
 
@@ -267,11 +271,19 @@ pub fn LogsPage() -> impl IntoView {
     // Rows live in a memo rather than a closure-local Vec. The <For> below
     // reads this from a stable position in the tree, so a refetch diffs rows
     // by request_id instead of tearing down and rebuilding the whole tbody.
+    // `Arc` per row: `<For each>` takes an owned collection, so every render
+    // cloned the whole page worth of entries, and each row then cloned its own
+    // entry twice more. Copying pointers turns all of that into a no-op.
     let rows = Memo::new(move |_| {
         logs_resource
             .get()
             .and_then(|r| r.ok())
-            .map(|d| d.items)
+            .map(|d| {
+                d.items
+                    .into_iter()
+                    .map(std::sync::Arc::new)
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default()
     });
 
@@ -281,25 +293,31 @@ pub fn LogsPage() -> impl IntoView {
     });
 
     let do_query = move |_| {
-        applied.set(snapshot_filter());
-        page.set(1);
+        batch(|| {
+            applied.set(snapshot_filter());
+            page.set(1);
+        });
     };
 
     let do_reset = move |_| {
         let now = now_timestamp();
         let today = midnight_ts(now);
-        set_start_ts.set(Some(today - 6 * 86400));
-        // exclusive backend bound (< end_ts), ~1s gap is negligible
-        set_end_ts.set(Some(today + 86399));
-        set_provider_name.set(String::new());
-        set_model_name.set(String::new());
-        set_api_key_name.set(String::new());
-        set_client_ip.set(String::new());
-        set_status.set(String::new());
-        set_endpoint.set(String::new());
-        set_is_streaming.set(None);
-        applied.set(snapshot_filter());
-        page.set(1);
+        // One batch: eleven separate writes would notify the resource
+        // eleven times and fire a fetch for each of the intermediate states.
+        batch(|| {
+            set_start_ts.set(Some(today - 6 * 86400));
+            // exclusive backend bound (< end_ts), ~1s gap is negligible
+            set_end_ts.set(Some(today + 86399));
+            set_provider_name.set(String::new());
+            set_model_name.set(String::new());
+            set_api_key_name.set(String::new());
+            set_client_ip.set(String::new());
+            set_status.set(String::new());
+            set_endpoint.set(String::new());
+            set_is_streaming.set(None);
+            applied.set(snapshot_filter());
+            page.set(1);
+        });
     };
 
     let on_start_date = move |ev: leptos::ev::Event| {
@@ -432,6 +450,7 @@ pub fn LogsPage() -> impl IntoView {
                             <option value="/chat/completions">{"/chat/completions"}</option>
                             <option value="/completions">{"/completions"}</option>
                             <option value="/embeddings">{"/embeddings"}</option>
+                            <option value="/responses">{"/responses"}</option>
                         </select>
                     </div>
                     <div class="col-span-1">
@@ -499,7 +518,7 @@ pub fn LogsPage() -> impl IntoView {
                     // component is not rebuilt, so keyed diffing applies.
                     <Show when=move || failure.get().is_none()>
                         <Show
-                            when=move || !rows.get().is_empty()
+                            when=move || rows.with(|r| !r.is_empty())
                             fallback=move || {
                                 view! {
                                     <div class="p-12 text-center text-gray-400 dark:text-ink-500 text-sm">
@@ -554,29 +573,49 @@ pub fn LogsPage() -> impl IntoView {
                                         >
                                             {{
                                                 let e = entry.clone();
-                                                let entry_clone = entry.clone();
+                                                let created_at = timestamp_str(e.timestamp);
+                                                let latency = latency_s(e.latency_ms);
+                                                let provider_name = e.provider_name.clone();
+                                                let model_name = e.model_name.clone();
+                                                let is_streaming = e.is_streaming;
+                                                let ttft_ms = e.time_to_first_token_ms;
+                                                let prompt = e.prompt_tokens.unwrap_or(0);
+                                                let cached = e.cached_tokens.unwrap_or(0);
+                                                let completion = e.completion_tokens.unwrap_or(0);
+                                                let client_ip = e.client_ip.clone();
+                                                let status = e.status.clone();
+                                                let cls = match status.parse::<u16>() {
+                                                    Ok(code) if code >= 400 => CLASS_PILL_RED,
+                                                    Ok(_) => CLASS_PILL_GREEN,
+                                                    Err(_) => grey_pill(),
+                                                };
+                                                // One pointer copy, then the values the closures below read.
+                                                // An `Arc` is captured whole rather than field by field, so a
+                                                // closure that read `e.is_streaming` would take the row with it.
+                                                // The backend stores "pending" for in-flight or aborted
+                                                // rows, so a non-numeric status is unknown, not a success.
                                                 view! {
                                                     <tr
                                                         class="odd:bg-gray-50 dark:odd:bg-ink-900/50 cursor-pointer hover:bg-gray-100 dark:hover:bg-ink-800/50"
-                                                        on:click=move |_| detail_item.set(Some(entry_clone.clone()))
+                                                        on:click=move |_| detail_item.set(Some((*entry).clone()))
                                                     >
                                                         <td class="px-6 py-4 text-gray-400 dark:text-ink-500 text-sm">
-                                                            {timestamp_str(e.timestamp)}
+                                                            {created_at.clone()}
                                                         </td>
                                                         <td class="px-6 py-4 text-gray-800 dark:text-ink-200 font-medium whitespace-nowrap">
-                                                            {e.provider_name}
+                                                            {provider_name.clone()}
                                                         </td>
                                                         <td class="px-6 py-4 text-gray-600 dark:text-ink-400 whitespace-nowrap">
-                                                            {e.model_name}
+                                                            {model_name.clone()}
                                                         </td>
                                                         <td class="px-6 py-4 whitespace-nowrap">
                                                             <div class="flex items-center gap-1">
                                                                 <span class=format!(
                                                                     "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium {}",
                                                                     CLASS_PILL_BLUE,
-                                                                )>{format!("{:.2}s", latency_s(e.latency_ms))}</span>
+                                                                )>{format!("{:.2}s", latency)}</span>
                                                                 <Show
-                                                                    when=move || e.is_streaming
+                                                                    when=move || is_streaming
                                                                     fallback=move || {
                                                                         view! {
                                                                             <i class="fas fa-box text-xs text-gray-300 dark:text-ink-600"></i>
@@ -584,7 +623,7 @@ pub fn LogsPage() -> impl IntoView {
                                                                     }
                                                                 >
                                                                     {{
-                                                                        let ttft = e.time_to_first_token_ms.unwrap_or(0);
+                                                                        let ttft = ttft_ms.unwrap_or(0);
                                                                         let ttft_s = latency_s(ttft);
                                                                         view! {
                                                                             <span class=format!(
@@ -601,14 +640,14 @@ pub fn LogsPage() -> impl IntoView {
                                                         </td>
                                                         <td class="px-6 py-4 whitespace-nowrap">
                                                             <span class="text-gray-800 dark:text-ink-200 font-medium">
-                                                                {e.prompt_tokens.unwrap_or(0)}
+                                                                {prompt}
                                                             </span>
-                                                            {if e.cached_tokens.unwrap_or(0) > 0 {
+                                                            {if cached > 0 {
                                                                 view! {
                                                                     <span class=format!(
                                                                         "inline-flex ml-1 px-1.5 py-0.5 rounded text-xs font-medium {}",
                                                                         grey_pill(),
-                                                                    )>{e.cached_tokens.unwrap_or(0)}</span>
+                                                                    )>{cached}</span>
                                                                 }
                                                                     .into_any()
                                                             } else {
@@ -616,26 +655,16 @@ pub fn LogsPage() -> impl IntoView {
                                                             }}
                                                         </td>
                                                         <td class="px-6 py-4 text-gray-800 dark:text-ink-200 font-medium whitespace-nowrap">
-                                                            {e.completion_tokens.unwrap_or(0)}
+                                                            {completion}
                                                         </td>
                                                         <td class="px-6 py-4 text-gray-400 dark:text-ink-500 text-xs font-mono whitespace-nowrap">
-                                                            {e.client_ip.clone().unwrap_or_else(|| "-".to_string())}
+                                                            {client_ip.clone().unwrap_or_else(|| "-".to_string())}
                                                         </td>
                                                         <td class="px-6 py-4 text-center whitespace-nowrap">
-                                                            {{
-                                                                let code: u16 = e.status.parse().unwrap_or(0);
-                                                                let cls = if code >= 400 {
-                                                                    CLASS_PILL_RED
-                                                                } else {
-                                                                    CLASS_PILL_GREEN
-                                                                };
-                                                                view! {
-                                                                    <span class=format!(
-                                                                        "inline-block px-2 py-1 rounded-full text-xs font-medium {}",
-                                                                        cls,
-                                                                    )>{e.status.clone()}</span>
-                                                                }
-                                                            }}
+                                                            <span class=format!(
+                                                                "inline-block px-2 py-1 rounded-full text-xs font-medium {}",
+                                                                cls,
+                                                            )>{status.clone()}</span>
                                                         </td>
                                                     </tr>
                                                 }

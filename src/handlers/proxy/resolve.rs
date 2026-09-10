@@ -12,7 +12,7 @@ use axum::{Json, http::StatusCode};
 use crate::app::{AppState, NEGATIVE_CACHE_TTL, acquire_gate, insert_capped};
 use crate::db::{Model, Provider};
 use crate::error::{AitError, internal_error, not_found};
-use crate::middleware::CACHE_TTL;
+use crate::middleware::sliding_cache_read;
 use crate::providers::{UpstreamProvider, create_provider};
 
 /// Resolve the model the client named, and the provider that serves it.
@@ -24,7 +24,7 @@ use crate::providers::{UpstreamProvider, create_provider};
 pub(crate) async fn resolve_model_and_provider(
     state: &AppState,
     model_name: &str,
-) -> Result<(Model, Provider), (StatusCode, Json<AitError>)> {
+) -> Result<(Model, Arc<Provider>), (StatusCode, Json<AitError>)> {
     // Known-unknown first: it costs one lookup and keeps the negative verdict
     // out of `model_cache` entirely.
     if state
@@ -38,21 +38,9 @@ pub(crate) async fn resolve_model_and_provider(
         )));
     }
 
-    let cached = state.model_cache.get_mut(model_name).and_then(|mut entry| {
-        let age = entry.1.elapsed();
-        if age < CACHE_TTL {
-            // Slide positive entries so hot models stay cached. Only once a
-            // slice of the TTL is gone, though: refreshing on every hit would
-            // take a shard write lock for what is otherwise a pure read.
-            if age >= CACHE_TTL / 4 {
-                entry.1 = Instant::now();
-            }
-            Some(entry.0.clone())
-        } else {
-            None
-        }
-    });
-    if let Some(found) = cached {
+    // Positive entries slide so hot models stay cached; the sliding rule and
+    // the reason it must not take a write lock per hit live with the helper.
+    if let Some(found) = sliding_cache_read(&state.model_cache, model_name) {
         return Ok(found);
     }
 
@@ -67,6 +55,9 @@ pub(crate) async fn resolve_model_and_provider(
     drop(permit);
     match result {
         Ok(Ok(Some((m, p)))) => {
+            // One allocation shared by the cache and this response: `p` holds
+            // the upstream API key, so a hit must not clone it.
+            let p = Arc::new(p);
             let upstream = create_provider(&p, state.http_client.clone());
             insert_capped(
                 &state.provider_cache,
@@ -102,39 +93,24 @@ pub(crate) async fn resolve_model_and_provider(
 /// The upstream client for `provider`, reusing the cached one while fresh.
 pub(crate) fn cached_upstream(state: &AppState, provider: &Provider) -> Arc<dyn UpstreamProvider> {
     let max_entries = state.config.server.cache_max_entries as usize;
-    let cached = state
-        .provider_cache
-        .get_mut(&provider.id)
-        .and_then(|mut entry| {
-            let age = entry.1.elapsed();
-            if age < CACHE_TTL {
-                // Same sliding rule as the model cache above.
-                if age >= CACHE_TTL / 4 {
-                    entry.1 = Instant::now();
-                }
-                Some(entry.0.clone())
-            } else {
-                None
-            }
-        });
-    match cached {
-        Some(upstream) => upstream,
-        None => {
-            let upstream = create_provider(provider, state.http_client.clone());
-            insert_capped(
-                &state.provider_cache,
-                &provider.id,
-                (upstream.clone(), Instant::now()),
-                max_entries,
-            );
-            upstream
-        }
+    // Same sliding rule as the model cache above.
+    if let Some(upstream) = sliding_cache_read(&state.provider_cache, &provider.id) {
+        return upstream;
     }
+    let upstream = create_provider(provider, state.http_client.clone());
+    insert_capped(
+        &state.provider_cache,
+        &provider.id,
+        (upstream.clone(), Instant::now()),
+        max_entries,
+    );
+    upstream
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::middleware::CACHE_TTL;
     use std::time::Duration;
 
     struct MockProvider {
@@ -168,6 +144,138 @@ mod tests {
                 .unwrap();
             assert!(result.is_err(), "unknown model must not resolve");
         }
+    }
+
+    // ── Sliding TTL reads ──
+
+    fn test_provider(id: &str) -> crate::db::Provider {
+        crate::test_utils::create_test_provider(
+            id,
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+        )
+    }
+
+    #[test]
+    fn fresh_provider_cache_entry_is_served_without_being_rewritten() {
+        let (state, _dir) = crate::test_utils::create_test_state();
+        let provider = test_provider("p1");
+        // Just inside the sliding window: the hit must stay a read, where a
+        // `get_mut` per hit would have taken a write lock and reset this.
+        let age = CACHE_TTL / 4 - Duration::from_secs(5);
+        state.provider_cache.insert(
+            provider.id.clone(),
+            (
+                Arc::new(MockProvider {
+                    core: crate::test_utils::test_provider_core(),
+                }),
+                Instant::now() - age,
+            ),
+        );
+
+        let _upstream = cached_upstream(&state, &provider);
+
+        let stored = state.provider_cache.get(&provider.id).unwrap();
+        assert!(
+            stored.1.elapsed() >= age,
+            "a fresh entry must not be rewritten: {}s old",
+            stored.1.elapsed().as_secs()
+        );
+    }
+
+    #[test]
+    fn provider_cache_entry_past_a_quarter_ttl_is_slid() {
+        let (state, _dir) = crate::test_utils::create_test_state();
+        let provider = test_provider("p1");
+        let age = CACHE_TTL / 4 + Duration::from_secs(5);
+        state.provider_cache.insert(
+            provider.id.clone(),
+            (
+                Arc::new(MockProvider {
+                    core: crate::test_utils::test_provider_core(),
+                }),
+                Instant::now() - age,
+            ),
+        );
+
+        let _upstream = cached_upstream(&state, &provider);
+
+        let stored = state.provider_cache.get(&provider.id).unwrap();
+        assert!(
+            stored.1.elapsed() < Duration::from_secs(5),
+            "an entry past a quarter TTL must be slid: {}s old",
+            stored.1.elapsed().as_secs()
+        );
+    }
+
+    #[tokio::test]
+    async fn model_cache_hit_slides_without_a_db_lookup() {
+        let (state, _dir) = crate::test_utils::create_test_state();
+        let provider = Arc::new(test_provider("p1"));
+        state.model_cache.insert(
+            "m1".to_string(),
+            (
+                (
+                    crate::test_utils::create_test_model("m1", &provider.id),
+                    provider.clone(),
+                ),
+                Instant::now() - (CACHE_TTL / 4 + Duration::from_secs(5)),
+            ),
+        );
+
+        let (model, resolved) = resolve_model_and_provider(&state, "m1").await.unwrap();
+
+        assert_eq!(model.name, "m1");
+        assert_eq!(resolved.id, provider.id);
+        let stored = state.model_cache.get("m1").unwrap();
+        assert!(
+            stored.1.elapsed() < Duration::from_secs(5),
+            "a model entry past a quarter TTL must be slid"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_cache_hit_shares_the_cached_provider() {
+        let (state, _dir) = crate::test_utils::create_test_state();
+        let provider = Arc::new(test_provider("p1"));
+        state.model_cache.insert(
+            "m1".to_string(),
+            (
+                (
+                    crate::test_utils::create_test_model("m1", &provider.id),
+                    provider.clone(),
+                ),
+                Instant::now(),
+            ),
+        );
+
+        let (_model, resolved) = resolve_model_and_provider(&state, "m1").await.unwrap();
+
+        // The provider carries the upstream credential: a hit has to hand back
+        // the cached allocation rather than a copy of it.
+        assert!(
+            Arc::ptr_eq(&resolved, &provider),
+            "a model cache hit must clone a pointer, not the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn db_resolve_shares_one_provider_with_the_cache_it_fills() {
+        let (state, _dir) = crate::test_utils::create_test_state();
+        crate::test_utils::seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+            "m1",
+        );
+
+        let (_model, resolved) = resolve_model_and_provider(&state, "m1").await.unwrap();
+
+        let stored = state.model_cache.get("m1").unwrap();
+        assert!(
+            Arc::ptr_eq(&resolved, &stored.0.1),
+            "the resolved provider must be the allocation the cache keeps"
+        );
     }
 
     #[test]
@@ -259,11 +367,11 @@ mod tests {
             (
                 (
                     crate::test_utils::create_test_model("m", "p"),
-                    crate::test_utils::create_test_provider(
+                    Arc::new(crate::test_utils::create_test_provider(
                         "p",
                         crate::db::ProviderType::OpenAICompat,
                         "http://127.0.0.1:1",
-                    ),
+                    )),
                 ),
                 Instant::now(),
             )

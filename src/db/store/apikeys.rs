@@ -81,7 +81,7 @@ impl Database {
     pub fn list_api_keys(&self) -> Result<Vec<ApiKey>, DbError> {
         let conn = self.lock_reader();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, key_hash, display, name, created_at, updated_at, enabled, expires_at
                  FROM api_keys ORDER BY created_at",
             )

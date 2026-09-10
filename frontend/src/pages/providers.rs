@@ -155,10 +155,12 @@ pub fn ProvidersPage() -> impl IntoView {
                                                         <td class="px-6 py-4 text-gray-600 dark:text-ink-400">
                                                             {move || {
                                                                 type_names
-                                                                    .get()
-                                                                    .get(&p.provider_type().get())
-                                                                    .cloned()
-                                                                    .unwrap_or_else(|| p.provider_type().get())
+                                                                    .with(|names| {
+                                                                        names
+                                                                            .get(&p.provider_type().get())
+                                                                            .cloned()
+                                                                            .unwrap_or_else(|| p.provider_type().get())
+                                                                    })
                                                             }}
                                                         </td>
                                                         <td class="px-6 py-4 text-gray-400 dark:text-ink-500 text-xs font-mono">
@@ -219,11 +221,25 @@ pub fn ProvidersPage() -> impl IntoView {
 
         {move || match modal.get() {
             ProviderModal::Add => {
-                view! { <ProviderFormModal provider_types_resource state on_close /> }.into_any()
+                view! {
+                    <ProviderFormModal
+                        provider_types_resource
+                        state
+                        on_refetch=do_refetch
+                        on_close
+                    />
+                }
+                    .into_any()
             }
             ProviderModal::Edit(prov) => {
                 view! {
-                    <ProviderFormModal provider_types_resource state on_close edit_model=prov />
+                    <ProviderFormModal
+                        provider_types_resource
+                        state
+                        on_refetch=do_refetch
+                        on_close
+                        edit_model=prov
+                    />
                 }
                     .into_any()
             }
@@ -291,6 +307,7 @@ struct ProviderFormData {
 fn ProviderFormModal(
     provider_types_resource: LocalResource<Vec<(String, String)>>,
     state: Store<ProvidersStore>,
+    on_refetch: impl Fn() + 'static + Clone + Send,
     on_close: impl Fn() + 'static + Clone + Send,
     #[prop(optional)] edit_model: Option<Field<Provider>>,
 ) -> impl IntoView {
@@ -312,6 +329,22 @@ fn ProviderFormModal(
             })
             .unwrap_or_else(|| "openai_compat".to_string()),
     );
+    // The type list can resolve after the modal opens, leaving the signal on a
+    // fallback that is not among the options: no <option> is then selected and
+    // the browser shows the first one, so the DOM and the signal disagree.
+    Effect::new(move |_| {
+        let types = match provider_types_resource.get() {
+            Some(types) => types,
+            None => return,
+        };
+        if let Some((first, _)) = types.first()
+            && !types
+                .iter()
+                .any(|(id, _)| *id == provider_type.get_untracked())
+        {
+            provider_type.set(first.clone());
+        }
+    });
     let base_url = RwSignal::new(
         edit_model
             .map(|f| f.base_url().read_untracked().to_owned())
@@ -372,6 +405,7 @@ fn ProviderFormModal(
         edit_model,
         state.items(),
         form_error,
+        on_refetch.clone(),
         move || {
             let action_label = if is_edit {
                 ts!(ActionUpdated)
@@ -401,10 +435,15 @@ fn ProviderFormModal(
             form_error.set(ts!(BaseUrlInvalid));
             return;
         }
-        if !provider_url
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | ':' | '/'))
-        {
+        // Deliberately narrower than the backend's `validate_base_url`:
+        // that gate uses Unicode-aware `is_alphanumeric()`, so it also lets
+        // CJK and Cyrillic letters through. A client-side gate must never be
+        // broader than the server's, and a host with a non-ASCII letter in it
+        // is a typo often enough to be worth refusing here.
+        if !provider_url.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '-' | '_' | '~' | ':' | '/' | '[' | ']' | '%')
+        }) {
             form_error.set(ts!(BaseUrlInvalid));
             return;
         }
@@ -469,6 +508,7 @@ fn ProviderFormModal(
                 <select
                     id="form-type"
                     class=CLASS_INPUT
+                    prop:value=provider_type
                     on:change=move |ev| provider_type.set(event_target_value(&ev))
                 >
                     {move || {

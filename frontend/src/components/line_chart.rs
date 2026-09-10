@@ -10,7 +10,11 @@ pub struct ChartSeries {
     pub data: Vec<f64>,
 }
 
-fn build_line_option(x_data: &[String], series_list: &[ChartSeries], dark: bool) -> JsValue {
+fn build_line_option(
+    x_data: &[String],
+    series_list: &[ChartSeries],
+    dark: bool,
+) -> Option<JsValue> {
     let series_json: Vec<serde_json::Value> = series_list
         .iter()
         .map(|s| {
@@ -59,9 +63,15 @@ fn build_line_option(x_data: &[String], series_list: &[ChartSeries], dark: bool)
         "series": series_json,
     });
 
-    option
-        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
-        .unwrap()
+    // A panic here would abort the Effect mid-run and leave the chart showing
+    // the previous option, so the failure is logged and the update skipped.
+    match option.serialize(&serde_wasm_bindgen::Serializer::json_compatible()) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            leptos::logging::warn!("could not serialize line chart option: {:?}", e);
+            None
+        }
+    }
 }
 
 #[component]
@@ -81,11 +91,13 @@ pub fn LineChart(
         let Some(c) = chart.get() else {
             return;
         };
-        let option = build_line_option(
+        let Some(option) = build_line_option(
             &x_data.get(),
             &series_list.get(),
             dark.map(|d| d.get()).unwrap_or(false),
-        );
+        ) else {
+            return;
+        };
         c.set_option(&option);
     });
 

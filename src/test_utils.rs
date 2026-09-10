@@ -1,6 +1,6 @@
 use crate::app::AppState;
 use crate::config::{
-    AuthConfig, ConfigApp, DatabaseConfig, DlpConfig, LogConfig, LokiConfig, ProxyConfig,
+    AuthConfig, ConfigApp, DatabaseConfig, DlpConfig, JsonlConfig, LogConfig, ProxyConfig,
     SecurityConfig, ServerConfig, TrustedProxy,
 };
 use crate::db::{
@@ -15,7 +15,7 @@ use chrono::Utc;
 use dashmap::DashMap;
 use serde_json::Value;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -107,8 +107,10 @@ pub(crate) fn test_config(db_path: &str, log_path: &str) -> ConfigApp {
             host: "127.0.0.1".to_string(),
             port: 8000,
             health_detail: false,
+            health_cache_secs: 30,
             cache_cleanup_interval_secs: 300,
             cache_max_entries: 1000,
+            header_read_timeout_secs: 30,
             graceful_timeout_secs: 10,
             trusted_proxies: ["127.0.0.1", "::1"]
                 .iter()
@@ -137,7 +139,7 @@ pub(crate) fn test_config(db_path: &str, log_path: &str) -> ConfigApp {
             duckdb_memory_limit_mb: 512,
             duckdb_threads: 2,
             duckdb_query_timeout_secs: 60,
-            loki: LokiConfig::default(),
+            jsonl: JsonlConfig::default(),
         },
         proxy: ProxyConfig {
             timeout_secs: 300,
@@ -202,6 +204,10 @@ fn build_state(config: ConfigApp, dir: TempDir) -> (AppState, TempDir) {
         negative_model_cache: Arc::new(DashMap::new()),
         provider_cache: Arc::new(DashMap::new()),
         model_list_cache: Arc::new(std::sync::Mutex::new(None)),
+        health_probe: Arc::new(std::sync::Mutex::new(None)),
+        health_probe_lock: Arc::new(tokio::sync::Mutex::new(())),
+        health_probe_inflight: Arc::new(AtomicBool::new(false)),
+        health_probe_stranded: Arc::new(AtomicBool::new(false)),
         ssrf_dns_cache: Arc::new(DashMap::new()),
         pinned_clients: Arc::new(DashMap::new()),
         key_revision: Arc::new(AtomicU64::new(0)),
@@ -429,45 +435,6 @@ pub fn assert_no_deadlock<T: Send + 'static>(
             panic!("operation panicked before sending a result")
         }
     }
-}
-
-// ── Mock Loki server ──
-
-/// Start a mock Loki server on `127.0.0.1:0` that captures push payloads and
-/// responds with `status`. Returns `(base_url, captured_payloads)`. The server
-/// runs in a detached thread reclaimed when the test process exits.
-pub fn mock_loki_server(status: StatusCode) -> (String, Arc<Mutex<Vec<Value>>>) {
-    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let captured_for_handler = captured.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tx.send(format!("http://{addr}")).unwrap();
-
-            let app = Router::new().route(
-                "/loki/api/v1/push",
-                axum::routing::post(move |body: axum::body::Bytes| {
-                    let c = captured_for_handler.clone();
-                    async move {
-                        let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                        c.lock().unwrap().push(payload);
-                        status
-                    }
-                }),
-            );
-            axum::serve(listener, app).await.unwrap();
-        });
-    });
-
-    let base_url = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-    (base_url, captured)
 }
 
 // ── Mock upstream LLM server ──

@@ -119,6 +119,10 @@ pub async fn get_model(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<ModelResponse>, (StatusCode, Json<AitError>)> {
+    // Same check `create_model` and `update_model` run on a name: the path is
+    // attacker-controlled too, and a name that could not have been stored has
+    // no business reaching the query.
+    let name = validate_string(&name, "name", 128, model_name_chars)?;
     let name_clone = name.clone();
     let model = db_call(&state, move |db| db.get_model(&name_clone))
         .await?
@@ -132,6 +136,7 @@ pub async fn delete_model(
     Extension(request_id): Extension<RequestId>,
     Path(name): Path<String>,
 ) -> Result<(StatusCode,), (StatusCode, Json<AitError>)> {
+    let name = validate_string(&name, "name", 128, model_name_chars)?;
     let name_clone = name.clone();
     if !db_call(&state, move |db| db.delete_model(&name_clone)).await? {
         return Err(not_found(format!("Model '{}' not found", name)));
@@ -318,6 +323,47 @@ mod tests {
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(resp.json["upstream_model"], "gpt-upstream-v2");
         assert_eq!(resp.json["enabled"], serde_json::Value::Bool(false));
+    }
+
+    /// A name the API would never have stored, sent as a path segment. `$` is
+    /// a legal URI character, so it reaches the handler undecoded.
+    const INVALID_MODEL_NAME: &str = "bad$name";
+
+    #[tokio::test]
+    async fn get_model_invalid_name_bad_request() {
+        let (router, _dir) = setup().await;
+        let provider_id = create_provider(&router).await;
+        create_model(&router, &provider_id, "gpt-test").await;
+        let resp = send_request(
+            &router,
+            Method::GET,
+            &format!("/api/models/{INVALID_MODEL_NAME}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(resp.json["code"], 400);
+    }
+
+    #[tokio::test]
+    async fn delete_model_invalid_name_bad_request() {
+        let (router, _dir) = setup().await;
+        let provider_id = create_provider(&router).await;
+        create_model(&router, &provider_id, "gpt-test").await;
+        let resp = send_request(
+            &router,
+            Method::DELETE,
+            &format!("/api/models/{INVALID_MODEL_NAME}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(resp.json["code"], 400);
+        // Rejected before any DB call, so the model it did not match survives.
+        let resp = send_request(&router, Method::GET, "/api/models/gpt-test", None, None).await;
+        assert_eq!(resp.status, StatusCode::OK);
     }
 
     #[tokio::test]

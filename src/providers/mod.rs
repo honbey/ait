@@ -39,25 +39,38 @@ pub trait UpstreamProvider: Send + Sync {
             .finalize_request(body, stream, upstream_model, upstream_path)
     }
 
-    fn transform_response(&self, body: &[u8], model_name: &str) -> Vec<u8> {
+    /// The transformed response as a `Value`, or `None` when the body is not
+    /// JSON.
+    ///
+    /// This, not [`UpstreamProvider::transform_response`], is what a provider
+    /// overrides: a caller that also needs a field out of the payload (the
+    /// non-streamed path reads `usage`) can then read it off this `Value`
+    /// instead of parsing the serialized form a second time.
+    fn transform_value(&self, body: &[u8], model_name: &str) -> Option<serde_json::Value> {
         transform_with(body, model_name, |_| {})
+    }
+
+    fn transform_response(&self, body: &[u8], model_name: &str) -> Vec<u8> {
+        match self.transform_value(body, model_name) {
+            Some(val) => serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec()),
+            None => body.to_vec(),
+        }
     }
 }
 
-/// Parse a response, stamp the shadow fields, apply a provider-specific
-/// rewrite and serialize it again. Any step that fails falls back to the bytes
-/// upstream sent, so a rewrite can never turn a good response into an error.
+/// Parse a response, stamp the shadow fields and apply a provider-specific
+/// rewrite. `None` when the body is not JSON, so the caller falls back to the
+/// bytes upstream sent and a rewrite can never turn a good response into an
+/// error.
 fn transform_with(
     body: &[u8],
     model_name: &str,
     rewrite: impl FnOnce(&mut serde_json::Value),
-) -> Vec<u8> {
-    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return body.to_vec();
-    };
+) -> Option<serde_json::Value> {
+    let mut val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     inject_default_shadow(&mut val, model_name);
     rewrite(&mut val);
-    serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec())
+    Some(val)
 }
 
 pub struct ProviderCore {
@@ -211,6 +224,31 @@ mod tests {
         let input = b"not json at all";
         let output = provider.transform_response(input, "my-model");
         assert_eq!(output, input);
+    }
+
+    #[test]
+    fn transform_value_returns_none_on_invalid_json() {
+        let provider = BareProvider {
+            core: crate::test_utils::test_provider_core(),
+        };
+        assert!(
+            provider
+                .transform_value(b"not json at all", "my-model")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn transform_response_serializes_an_overridden_transform_value() {
+        // The SSE path calls transform_response per event, so a provider that
+        // only overrides transform_value must still get its rewrite there.
+        let provider = OllamaProvider::new(crate::test_utils::test_provider_core());
+        let input = br#"{"choices":[{"delta":{"reasoning":"why"}}]}"#;
+        let output = provider.transform_response(input, "my-model");
+        let val: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(val["choices"][0]["delta"]["reasoning_content"], "why");
+        assert!(val["choices"][0]["delta"].get("reasoning").is_none());
+        assert_eq!(val["model"], "my-model");
     }
 
     // ── ProviderCore ──

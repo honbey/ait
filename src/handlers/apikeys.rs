@@ -85,10 +85,10 @@ pub async fn list_api_keys(
 pub async fn delete_api_key(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    Path(key): Path<String>,
+    Path(id): Path<String>,
 ) -> Result<(StatusCode,), (StatusCode, Json<AitError>)> {
-    let key_clone = key.clone();
-    let hash = db_call(&state, move |db| db.delete_api_key(&key_clone)).await?;
+    let id_clone = id.clone();
+    let hash = db_call(&state, move |db| db.delete_api_key(&id_clone)).await?;
     state.api_key_cache.remove(&hash);
     // Invalidate every lookup already in flight: those read the row before the
     // delete and would otherwise cache a key that no longer exists, keeping it
@@ -96,7 +96,7 @@ pub async fn delete_api_key(
     // window - its TTL is far shorter than the entry it has to outlive.
     state.key_revision.fetch_add(1, Ordering::AcqRel);
 
-    audit(&state, request_id, "delete", "api_key", key);
+    audit(&state, request_id, "delete", "api_key", id);
 
     Ok((StatusCode::NO_CONTENT,))
 }
@@ -111,7 +111,7 @@ pub struct UpdateApiKeyRequest {
 pub async fn update_api_key(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    Path(key_id): Path<String>,
+    Path(id): Path<String>,
     Json(input): Json<UpdateApiKeyRequest>,
 ) -> Result<Json<ApiKeyResponse>, (StatusCode, Json<AitError>)> {
     let name = match input.name {
@@ -126,7 +126,7 @@ pub async fn update_api_key(
         None => None,
     };
     let updates = ApiKeyUpdate {
-        id: key_id.clone(),
+        id: id.clone(),
         name,
         enabled: input.enabled,
         expires_at: input
@@ -149,7 +149,7 @@ pub async fn update_api_key(
     // entry must say, so drop any in-flight lookup that read the old row.
     state.key_revision.fetch_add(1, Ordering::AcqRel);
 
-    audit(&state, request_id, "update", "api_key", key_id);
+    audit(&state, request_id, "update", "api_key", id);
 
     Ok(Json(ApiKeyResponse {
         id: updated.id.clone(),

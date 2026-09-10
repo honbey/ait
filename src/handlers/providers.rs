@@ -147,6 +147,7 @@ pub async fn create_provider(
         &state.config.security.ssrf_allowed_cidrs,
         &state.ssrf_dns_cache,
         &input.name,
+        state.config.server.cache_max_entries as usize,
     )
     .await
     .map_err(|e| e.into_response())?;
@@ -221,6 +222,7 @@ pub async fn update_provider(
             &state.config.security.ssrf_allowed_cidrs,
             &state.ssrf_dns_cache,
             &id,
+            state.config.server.cache_max_entries as usize,
         )
         .await
         .map_err(|e| e.into_response())?;

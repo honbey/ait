@@ -181,10 +181,12 @@ pub fn ModelsPage() -> impl IntoView {
                                                             <td class="px-6 py-4 text-gray-600 dark:text-ink-400">
                                                                 {move || {
                                                                     provider_names
-                                                                        .get()
-                                                                        .get(&m.provider_id().get())
-                                                                        .cloned()
-                                                                        .unwrap_or_else(|| { m.provider_id().get() })
+                                                                        .with(|names| {
+                                                                            names
+                                                                                .get(&m.provider_id().get())
+                                                                                .cloned()
+                                                                                .unwrap_or_else(|| m.provider_id().get())
+                                                                        })
                                                                 }}
                                                             </td>
                                                             <td class="px-6 py-4 text-gray-600 dark:text-ink-400">
@@ -246,40 +248,23 @@ pub fn ModelsPage() -> impl IntoView {
 
         {move || match modal.get() {
             ModelModal::Add => {
-                view! { <ModelFormModal providers_resource state on_close /> }.into_any()
-            }
-            ModelModal::Edit(model) => {
-                view! { <ModelFormModal providers_resource state on_close edit_model=model /> }
+                view! { <ModelFormModal providers_resource state on_refetch=do_refetch on_close /> }
                     .into_any()
             }
-            ModelModal::Delete(model) => {
-                let model_name = model.name().read_untracked().to_owned();
-                let item_name = model_name.clone();
-                let action: Action<(), Result<(), String>> = Action::new_local({
-                    let name = model_name.clone();
-                    move |_: &()| {
-                        let n = name.clone();
-                        async move { api::delete_model(&n).await.map_err(|e| e.to_string()) }
-                    }
-                });
-                let on_success = move || {
-                    state.items().write().retain(|m| m.name != model_name);
-                    on_close();
-                };
-                // Built inside a render closure, so this is not disposed with
-                // the modal: it accumulates in the page's arena until the page
-                // is left. At open/close frequency that is negligible; it needs
-                // a component of its own if this ever renders per row.
+            ModelModal::Edit(model) => {
                 view! {
-                    <DeleteConfirmModal
-                        entity_name=Box::new(t!(Models))
-                        item_name
-                        action
+                    <ModelFormModal
+                        providers_resource
+                        state
+                        on_refetch=do_refetch
                         on_close
-                        on_success
+                        edit_model=model
                     />
                 }
                     .into_any()
+            }
+            ModelModal::Delete(model) => {
+                view! { <ModelDeleteModal model state on_close /> }.into_any()
             }
             ModelModal::Detail(model) => {
                 view! { <ModelDetailModal model providers_resource on_close /> }.into_any()
@@ -301,6 +286,7 @@ struct ModelFormData {
 fn ModelFormModal(
     providers_resource: LocalResource<Vec<(String, String)>>,
     state: Store<ModelsStore>,
+    on_refetch: impl Fn() + 'static + Clone + Send,
     on_close: impl Fn() + 'static + Clone + Send,
     #[prop(optional)] edit_model: Option<Field<Model>>,
 ) -> impl IntoView {
@@ -318,6 +304,22 @@ fn ModelFormModal(
             })
             .unwrap_or_default(),
     );
+    // The provider list can resolve after the modal opens, leaving the signal
+    // on an empty fallback: no <option> is then selected and the browser shows
+    // the first one, so the DOM and the signal disagree.
+    Effect::new(move |_| {
+        let providers = match providers_resource.get() {
+            Some(providers) => providers,
+            None => return,
+        };
+        if let Some((first, _)) = providers.first()
+            && !providers
+                .iter()
+                .any(|(id, _)| *id == provider_id.get_untracked())
+        {
+            provider_id.set(first.clone());
+        }
+    });
     let upstream_model = RwSignal::new(
         edit_model
             .map(|f| f.upstream_model().read_untracked().to_owned())
@@ -368,6 +370,7 @@ fn ModelFormModal(
         edit_model,
         state.items(),
         form_error,
+        on_refetch.clone(),
         move || {
             let action_label = if is_edit {
                 ts!(ActionUpdated)
@@ -448,6 +451,7 @@ fn ModelFormModal(
                 <select
                     id="form-provider"
                     class=CLASS_INPUT
+                    prop:value=provider_id
                     on:change=move |ev| provider_id.set(event_target_value(&ev))
                 >
                     {move || {
@@ -487,6 +491,43 @@ fn ModelFormModal(
 
             <ToggleField id="form-enabled" signal=enabled label=ts!(StatusEnabled) />
         </FormModalShell>
+    }
+}
+
+/// Its own component so the delete action is created under an owner that is
+/// disposed with the modal. Built inline in the page's render closure it was
+/// re-created on every open and left behind in the arena.
+#[component]
+fn ModelDeleteModal(
+    model: Field<Model>,
+    state: Store<ModelsStore>,
+    on_close: impl Fn() + 'static + Clone + Send,
+) -> impl IntoView {
+    let model_name = model.name().read_untracked().to_owned();
+    let delete_action: Action<(), Result<(), String>> = Action::new_local({
+        let name = model_name.clone();
+        move |_: &()| {
+            let n = name.clone();
+            async move { api::delete_model(&n).await.map_err(|e| e.to_string()) }
+        }
+    });
+    let on_success = {
+        let retained_name = model_name.clone();
+        let close = on_close.clone();
+        move || {
+            state.items().write().retain(|m| m.name != retained_name);
+            close();
+        }
+    };
+
+    view! {
+        <DeleteConfirmModal
+            entity_name=Box::new(t!(Models))
+            item_name=model_name
+            action=delete_action
+            on_close
+            on_success
+        />
     }
 }
 

@@ -4,31 +4,34 @@
 
 ### Breaking Changes
 
-- **环境变量覆盖改用双下划线分隔层级** — 此前 `separator` 与前缀分隔符都是单个下划线，导致名字里含下划线的配置项（`server.cache_max_entries`、`proxy.timeout_secs`、`log.retention_days`、`database.reader_pool_size` 等约 30 项）**无法被覆盖且静默失效**，实际只有 9 个单词名可以覆盖。现在格式为 `AIT_<SECTION>__<KEY>`：
-  - `AIT_SERVER__PORT=9000`、`AIT_SERVER__CACHE_MAX_ENTRIES=500`、`AIT_SECURITY__DLP__ENABLED=true`
-  - 列表用逗号分隔：`AIT_SECURITY__CORS_ALLOWED_ORIGINS=https://a.example.com,https://b.example.com`
-  - 旧的单下划线写法（`AIT_SERVER_PORT`）不再生效，启动时会对无法对应到任何配置项的 `AIT_*` 变量打印 `warn`，不再静默
-  - 空值（`AIT_SERVER__PORT=`）等同未设置
-- **环境变量覆盖的两个已知限制** — 列表值内的逗号无法转义；列表只有单个元素且该元素形如数字或布尔时
-  （`AIT_SECURITY__DLP__SENSITIVE_VALUES=13800138000` 会被解析成整数）无法设置。两种情况请改用配置文件
-
-### 修复
-
-- **流式上游错误响应体无大小上限** — 流式路径在收到非 2xx 时用 `response.text()` 读取上游响应体，该函数没有大小限制。上游若以「永不结束的 body」应答错误，代理会一直读完为止。现在两处响应体读取共用同一个受 `proxy.max_response_body_bytes` 约束的 helper
-- **`proxy.stream = false` 未覆盖客户端的 `"stream": true`** — 关闭流式时客户端自带的 `"stream": true` 会原样发给上游，导致上游按 SSE 返回、代理却按单个 JSON body 读取并以 `application/json` 返回 SSE 内容，用量统计也随解析失败一起丢失。现在 `stream` 标志无论开关都会写入；请求体不是 JSON 对象时改为报错，而非静默放行
-- **上游响应头近乎全量透传** — 此前「除黑名单外所有 `x-*` 头」都会透传。改为白名单 `proxy.forward_response_headers`：不配该项时默认 `["retry-after", "x-request-id", "x-ratelimit-*"]`，`[]` 一个都不转发，`["*"]` 全放行；支持尾部通配（`x-ratelimit-*`）。分帧头、`content-type`、`authorization`、`set-cookie` 无论怎么配都不透传
-- **文档与代码不符** — `max_response_body_bytes` 超限实际返回 502、`max_request_body_bytes` 超限由 axum 返回 413（原文档均写 400）；健康检查实际路径为 `/health`（README 原写 `/v1/health`）
-- **DB 闸门饱和改为返回 503** — 代理路径（API Key 校验、模型解析、`/v1/models`）与 admin 路径（`db_call`）的并发闸门占满后，此前会一直排队到 `run_blocking` 的 30s 截止才报错，客户端表现为请求长时间无响应。现在等待闸门超过 5s 即返回 `503 service_unavailable`，可直接重试
-- **admin 路径新增并发闸门** — `/api/*` 的 15 处 `db_call` 此前没有任何闸门，控制台轮询 `/api/data/*` 可占满阻塞池并把代理路径挤到排队。三个闸门（auth / model / admin）的宽度现在统一由阻塞池与 SQLite 连接数推导（默认 auth、model 各 10，admin 5），并随 `database.reader_pool_size` 变化
-- **admin 请求 60s 上限** — `/api/*` 超过 60s 未完成即返回 408。此前没有整体上限，卡住的请求会一直持有连接直到客户端放弃。底下每一步本就有界（`run_blocking` 30s、DuckDB `analytics_timeout_secs`），所以这一层只在那些都没兜住时才触发
+- **`log.loki.*` 移除，改为 JSONL 镜像** — 旁路镜像不再向 Loki 推送：每条事件（access / proxy / audit）作为一行 JSON 打到 tracing 输出（与其余日志同一条 stdout），target 为 `ait::jsonl`，收集器（Vector 等）按 target 选出并解析 `msg`。配置只剩 `log.jsonl.enabled`；地址、labels、鉴权、批量与超时设置一并移除，启动期"只配半个鉴权对就拒绝启动"那条校验随之取消。它只由该开关控制：`main` 会把 target 显式写进 filter，因此 `log.level` 调低或存在 `RUST_LOG` 都不会让镜像静默消失。队列有界，持续突发下丢弃并按秒汇总告警，DuckDB 那份才是记录
+- **分析接口与数据库闸门饱和时返回 503 而非 429** — 这里没有任何按客户端限流的机制，队列满只说明 worker 忙，429 会让调用方以为「少发点就好」。改回 503 与并发闸门一致，也让只给 503 加的 `Retry-After` 覆盖到这些响应。有脚本在匹配 429 的话需要改
+- **DuckDB 超时不再允许配到 admin 请求上限之上** — `/api/*` 的整体上限从 60s 降到 45s，以落在参考部署 nginx 的读超时之内，让带 `request_id` 的 408 能先于代理的 504 到达。`log.analytics_timeout_secs` 与 `log.proxy_log_timeout_secs` 配到 45 及以上现在启动即拒绝：被允许跑 90s 的请求会在 45s 被自己的超时层掐断。默认值（10 / 30）不受影响
+- **CORS `*` 不再作用于 `/api` 与 `/health`** — `/api/*` 由反向代理鉴权、本身无鉴权，`Access-Control-Allow-Origin: *` 会让任意站点读取管理接口并签发明文密钥。含 `*` 时只对 `/v1` 放行，另两者拒绝所有跨域请求；控制台与后端不同源时请显式列出 origin
+- **provider 重名不再只在新建时拦** — `providers.name` 缺唯一约束，改名也不查重。现在建表带 `UNIQUE`、启动时为已有库补索引（库里已有重名则告警跳过、不因此拒绝启动），改名撞名返回 409 而不是撞索引报 500
+- **不以空行结尾的 SSE 流现在能统计到真实用量** — 流结束时缓冲区里剩余的那段此前整块交给序列化器，而它带 `data: ` 前缀、不是合法 JSON，于是原样透传：既没提取 `usage`（日志里的 token 数退回请求体估算值），也没注入 `model` 与 `system_fingerprint`。现在尾包与正常事件同路径，客户端会开始收到带 `model` 的最后一个事件；以 `data: [DONE]\n\n` 收尾的上游看不到差别。尾包的字节此前也不计入 `response_body_size`
 
 ### 新增功能
 
-- **`proxy.forward_response_headers`** — 上游响应头透传白名单。不配该项时默认 `["retry-after", "x-request-id", "x-ratelimit-*"]`，`[]` 一个都不转发，`["*"]` 全放行；支持尾部通配（`x-ratelimit-*`）。分帧头、`content-type`、`authorization`、`set-cookie` 无论怎么配都不透传
+- **`server.header_read_timeout_secs`（默认 30，`0` 关闭）** — 客户端发送请求头的时限。此前没有上限，每次只发几个字节头部的连接可以无限期占住连接槽。只约束请求头，不影响流式与耗时较长的上游调用
+- **详细健康检查复用数据库探测结果（`server.health_cache_secs`，默认 30，最低 5）** — 此前每个 `/health` 都跑一次真实查询，控制台轮询或编排系统探活会反复占用阻塞线程与连接。副作用是 `degraded` 最多滞后该间隔
+
+### 修复
+
+- **管理接口的失败变得可解释** — admin 请求超时现在带标准错误体与 `request_id`（此前只有一个裸的 408 状态，控制台无从显示也无从排查）；控制台写操作不再设客户端超时（中止一次可能已落库的创建，会让重试静默产生第二把密钥），读操作上限 50s，让服务端 45s 的 408 成为权威结论
+- **上游错误响应体不再写进默认日志** — 上游常把请求回显在错误体里，其中含用户的 prompt 与其中的 PII。现在 `warn` 只记状态码与字节数，截断内容降到 `debug`、完整内容留在 `trace`
+- **`/v1/models` 不再列出所属 provider 已禁用的模型** — 此前只按模型自身的 `enabled` 过滤，与模型解析路径不一致：客户端枚举后会选到必然 404 的模型，`owned_by` 也会暴露已禁用 provider 的名称
+- **模型名与 provider 名的校验补齐** — `get_model` / `delete_model` 此前跳过路径参数校验（只有 `update_model` 校验）；模型名未做 URL 编码，名字里的空格会生成错误的 URL
+- **两处缓存绕过容量上限** — `negative_key_cache` 与 `ssrf_dns_cache` 此前用裸 `insert`：前者填满后新条目不再缓存，后者完全没有上限。现在与其它缓存一致
+- **SSRF 黑名单补上 Teredo（`2001::/32`）**；**短值的掩码改为整体隐藏**（掩码本身占 6 个字符，此前长度只比前后缀多 1 的值几乎等于明文）；**分析错误日志带上 request id**
+- **SQLite 连接参数补齐**（`synchronous=NORMAL`、`cache_size`、`temp_store`；剩余三处 `prepare` 改为 `prepare_cached`），并收紧 provider 名的字符集约束；**`log.retention_days = 0` 现在会启动告警**（截止时间是「此刻」，下一次清理会删掉整张日志表）
+- **控制台** — provider 的 `base_url` 校验与后端对齐（IPv6 字面量此前存不进去）、模型名做 URL 编码、日志状态非数字时不再显示为成功、编辑 API Key 不再静默赋予 30 天有效期、写入结果不确定时改为刷新、概览页日期选择器回写服务端实际生效的区间、日志端点筛选补 `/responses`、storage 探测键不再残留
 
 ### 优化
 
-- **静态资源缓存策略** — Trunk 加过哈希的产物（WASM 包、Tailwind 样式表）现在带 `Cache-Control: public, max-age=31536000, immutable`；`index.html` 与 `copy-file` 复制的资源（`echarts.min.js`、Font Awesome、locale）保持 `no-cache`，因为它们的名字固定而内容会随发布变化。API 与代理响应改为 `no-store`；流式响应沿用其原有的 `no-cache`
+- **代理热路径不再为每个请求取分片写锁** — 缓存命中此前用 `get_mut` 滑动 TTL，于是每个请求都在一个分片写锁上串行；现在先 `get` 读取并克隆，只有确实需要滑动时才短暂取一次 `get_mut`
+- **热路径不再深拷贝 Provider**（改为共享 `Arc`，其中包含上游 API Key）；**非流式响应体只解析一次**（此前 `transform_response` 与 `parse_usage` 各解析一遍，接近上限的响应峰值内存是自身的数倍）
+- **控制台** — 统计载荷共享 `Arc`、表格改为借用 id→name 映射、日志行共享 `Arc`；概览页只挂载当前标签页的图表；列表加 key、删除动作收窄作用域；日志的查询/重置/改每页合并为一次批量更新
 
 ## [v0.2.1] - 2026-09-05
 

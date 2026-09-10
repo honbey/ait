@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::{
     Extension, Json as AxumJson,
@@ -10,7 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::app::{AppState, acquire_gate};
 use crate::db::{ApiKeyContext, ProxyEvent, RequestId};
@@ -84,6 +85,158 @@ proxy_endpoint!(completions, "/completions");
 proxy_endpoint!(embeddings, "/embeddings");
 proxy_endpoint!(responses, "/responses");
 
+/// How long a caller waits to be the one running the probe, before answering
+/// `false` instead.
+///
+/// Enormous against a healthy probe, which is one `count` against a local
+/// SQLite file. Deliberately small against anything else: this route carries no
+/// timeout layer, and no result it may serve is older than
+/// `health_cache_secs`, the window the operator declared as how stale an answer
+/// may be. Not answered inside that window means not answered, and reporting
+/// anything else would be the health check hiding the failure it exists to
+/// report.
+///
+/// What failure it reports is deliberately broader than the database. That
+/// `COUNT(*)` is answered in well under a millisecond, so it is not this query
+/// that can take seconds - it is the machinery around it: the four readers it
+/// shares with every admin read, or the blocking pool it shares with model
+/// resolution, API key authentication and `tokio::fs`. A timeout here therefore
+/// reads as "this process could not answer one trivial query inside the
+/// window": true of a sick database, and still true when the database is
+/// healthy and Ait is the thing not keeping up. That is the honest reading of
+/// `degraded`. What it cannot do is tell those two apart, so a check that needs
+/// to name the database as the culprit does not belong on this endpoint.
+///
+/// A timed-out answer is not cached, so one slow moment costs one or two polls
+/// rather than sticking for a whole window.
+///
+/// `tokio`'s paused clock would make the test below free, but that needs its
+/// `test-util` feature, which this build does not enable; until it does, the
+/// one test that crosses this bound pays two real seconds for it.
+const HEALTH_PROBE_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the database answers a query, reusing a recent answer.
+///
+/// The probe is cached because it runs on a blocking thread without a gate:
+/// an orchestrator polling every few seconds could otherwise hold one for the
+/// whole `run_blocking` deadline whenever SQLite is merely slow.
+///
+/// It is also single-flight, which the cache alone does not give. The cached
+/// value is written only once the probe has come back, so nothing deduplicates
+/// the window in between: every caller arriving while a probe runs starts
+/// another. That mattered more than it looks, because `busy_timeout` only
+/// bounds lock contention - a hung IO on the database file is not bounded by
+/// it, so a stranded probe keeps both things it took: a thread from the pool
+/// the proxy path shares, and the `Mutex<Connection>` of one of the four
+/// readers `count_providers` is answered from. Neither comes back.
+///
+/// [`AppState::health_probe_lock`] bounds how long callers wait to be the one
+/// probing, and [`AppState::health_probe_inflight`] makes sure only one probe
+/// is ever on a blocking thread - including the ones whose caller already gave
+/// up on them.
+async fn db_is_reachable(state: &AppState) -> bool {
+    let ttl = Duration::from_secs(state.config.server.health_cache_secs);
+    // Read before the await and drop the guard with it: that mutex is not an
+    // async one, and holding it across the probe would serialize every
+    // detailed /health behind a slow database - the exact thing this cache
+    // exists to avoid.
+    {
+        let guard = state.health_probe.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((taken_at, ok)) = *guard
+            && taken_at.elapsed() < ttl
+        {
+            return ok;
+        }
+    }
+
+    // Serializing the whole probe, not just the write. A tokio mutex because
+    // the guard is held across the round trip. Callers arriving while one runs
+    // wait rather than probing themselves, and the bound is what keeps that
+    // from becoming a queue: see [`HEALTH_PROBE_WAIT`].
+    let Ok(_probing) =
+        tokio::time::timeout(HEALTH_PROBE_WAIT, state.health_probe_lock.lock()).await
+    else {
+        return false;
+    };
+
+    // Re-read now that we hold it: whoever ran the probe wrote its result
+    // before releasing, which is the only reason waiting pays for itself.
+    if let Some((taken_at, ok)) = *state.health_probe.lock().unwrap_or_else(|e| e.into_inner())
+        && taken_at.elapsed() < ttl
+    {
+        return ok;
+    }
+
+    // The lock above cannot answer this: it is released when `run_blocking`
+    // gives up, while the task - and the reader connection it holds - keeps
+    // going. Starting another probe anyway would strand a second one, and with
+    // four readers by default and one attempt per `health_cache_secs`, a couple
+    // of minutes of a hung database is enough for no admin read to be
+    // answerable at all.
+    if state.health_probe_inflight.swap(true, Ordering::SeqCst) {
+        // Once per stranding, not once per poll: this state ends when the task
+        // returns, and for the read of the database file that strands it that
+        // is never. Until then /health answers degraded on every call, with the
+        // database looking healthy to everything else and nothing in the log
+        // pointing at why - which is the one thing a permanently failing check
+        // must never be.
+        if !state.health_probe_stranded.swap(true, Ordering::SeqCst) {
+            warn!(
+                "[health] a probe is still on its blocking thread; /health \
+                 reports degraded until it returns, and no further probe is \
+                 started"
+            );
+        }
+        return false;
+    }
+
+    // Deliberately not `db_call`: that takes the admin gate, whose five
+    // permits are what the console runs on. A probe every few seconds would
+    // hold all of them for the 30s `run_blocking` deadline whenever the
+    // database is merely slow, turning the console's own requests into 503s.
+    // A probe only needs a blocking thread, not a gate.
+    let db = state.db.clone();
+    let clearing = ClearProbeOnDrop {
+        inflight: Arc::clone(&state.health_probe_inflight),
+        stranded: Arc::clone(&state.health_probe_stranded),
+    };
+    let ok = matches!(
+        crate::run_blocking(move || {
+            let _stranded_guard = clearing;
+            db.count_providers()
+        })
+        .await,
+        Ok(Ok(_))
+    );
+    if let Ok(mut guard) = state.health_probe.lock() {
+        *guard = Some((Instant::now(), ok));
+    }
+    ok
+}
+
+/// Clears what a probe leaves behind when the task leaves the blocking thread.
+///
+/// A `Drop` rather than a trailing `store`: a panicking query unwinds past
+/// everything else in that closure, and one bad query would then leave /health
+/// reporting unhealthy forever, unable to try again. Whether the query
+/// returned, failed or panicked, nothing is left on the thread afterwards - and
+/// the stranding warning re-arms, so the next one is reported too.
+///
+/// Never called while the thread is stranded, which is the point: an
+/// unreachable database is reported once and then left alone, rather than once
+/// per poll for as long as the check is broken.
+struct ClearProbeOnDrop {
+    inflight: Arc<AtomicBool>,
+    stranded: Arc<AtomicBool>,
+}
+
+impl Drop for ClearProbeOnDrop {
+    fn drop(&mut self) {
+        self.inflight.store(false, Ordering::SeqCst);
+        self.stranded.store(false, Ordering::SeqCst);
+    }
+}
+
 pub async fn health(State(state): State<AppState>) -> AxumJson<serde_json::Value> {
     if state.config.server.health_detail {
         let uptime = Utc::now() - state.start_time;
@@ -92,19 +245,9 @@ pub async fn health(State(state): State<AppState>) -> AxumJson<serde_json::Value
         let mins = (total_secs % 3600) / 60;
         let secs = total_secs % 60;
 
-        // Deliberately not `db_call`: that takes the admin gate, whose five
-        // permits are what the console runs on. A probe every few seconds
-        // would hold all of them for the 30s `run_blocking` deadline whenever
-        // the database is merely slow, turning the console's own requests
-        // into 503s. A probe only needs a blocking thread, not a gate.
-        //
         // Also only in the detailed form: it costs a query, and the terse one
         // exists to be cheap.
-        let db = state.db.clone();
-        let db_ok = matches!(
-            crate::run_blocking(move || db.count_providers()).await,
-            Ok(Ok(_))
-        );
+        let db_ok = db_is_reachable(&state).await;
 
         // Still 200 when the database is unreachable. It is a single instance
         // over a local SQLite file, so an orchestrator that pulled it from
@@ -152,8 +295,13 @@ pub async fn list_models_proxy(
     .map_err(internal_error)?;
     drop(permit);
 
+    // Enabled providers only, so the map doubles as the provider half of the
+    // filter below. Resolution requires `m.enabled = 1 AND p.enabled = 1`
+    // (db/store/models.rs), so a model whose provider is off would be listed
+    // here and then 404 on use.
     let provider_names: HashMap<&str, &str> = providers
         .iter()
+        .filter(|p| p.enabled)
         .map(|p| (p.id.as_str(), p.name.as_str()))
         .collect();
 
@@ -161,17 +309,14 @@ pub async fn list_models_proxy(
         models
             .into_iter()
             .filter(|m| m.enabled)
-            .map(|m| {
-                let owned_by = provider_names
-                    .get(m.provider_id.as_str())
-                    .copied()
-                    .unwrap_or("unknown");
-                serde_json::json!({
+            .filter_map(|m| {
+                let owned_by = provider_names.get(m.provider_id.as_str()).copied()?;
+                Some(serde_json::json!({
                     "id": m.name,
                     "object": "model",
                     "created": m.created_at.timestamp(),
                     "owned_by": owned_by,
-                })
+                }))
             })
             .collect(),
     );
@@ -327,6 +472,7 @@ pub async fn proxy_request(
         &state.config.security.ssrf_allowed_cidrs,
         &state.ssrf_dns_cache,
         &provider_name,
+        state.config.server.cache_max_entries as usize,
     )
     .await?;
     // Execute against a client whose DNS is pinned to the verified IPs, so
@@ -487,7 +633,7 @@ mod tests {
     use super::*;
     use crate::db::{ApiKeyContext, RequestId};
     use crate::test_utils::{
-        create_test_provider, create_test_state, create_test_state_dlp,
+        create_test_model, create_test_provider, create_test_state, create_test_state_dlp,
         create_test_state_fast_logs, mock_upstream_endless_error, mock_upstream_hanging,
         mock_upstream_redirect, mock_upstream_server, mock_upstream_sse_server,
         mock_upstream_sse_silent, mock_upstream_truncated_body, seed_provider_and_model,
@@ -1301,6 +1447,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_models_proxy_omits_models_of_a_disabled_provider() {
+        // Listing such a model advertises one that 404s on use, and leaks the
+        // disabled provider's name as `owned_by`.
+        let (state, _dir) = create_test_state();
+        let raw_key = seed_provider_and_model(
+            &state,
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+            "test-model",
+        );
+        let mut disabled = create_test_provider(
+            "disabled-provider",
+            crate::db::ProviderType::OpenAICompat,
+            "http://127.0.0.1:1",
+        );
+        disabled.enabled = false;
+        state.db.insert_provider(disabled).unwrap();
+        state
+            .db
+            .insert_model(create_test_model("orphan-model", "disabled-provider"))
+            .unwrap();
+
+        let router = test_router(state);
+        let resp = send_request(&router, Method::GET, "/v1/models", Some(&raw_key), None).await;
+        assert_eq!(resp.status, axum::http::StatusCode::OK);
+        let ids: Vec<_> = resp.json["data"]
+            .as_array()
+            .expect("data should be an array")
+            .iter()
+            .map(|m| m["id"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(ids, vec!["test-model"]);
+    }
+
+    #[tokio::test]
     async fn list_models_proxy_rebuilds_its_cache_when_a_model_changes() {
         let (state, _dir) = create_test_state();
         let raw_key = seed_provider_and_model(
@@ -1352,6 +1533,225 @@ mod tests {
         assert_eq!(resp.json["status"], "ok");
         assert!(resp.json.get("version").is_some());
         assert!(resp.json.get("uptime_secs").is_some());
+    }
+
+    #[tokio::test]
+    async fn health_detail_reuses_the_cached_database_probe() {
+        let (mut state, _dir) = create_test_state();
+        {
+            let config = Arc::make_mut(&mut state.config);
+            config.server.health_detail = true;
+            config.server.health_cache_secs = 300;
+        }
+        let router = test_router(state.clone());
+
+        let first = send_request(&router, Method::GET, "/health", None, None).await;
+        assert_eq!(first.status, axum::http::StatusCode::OK);
+        assert_eq!(first.json["status"], "ok");
+        let taken_at = *state.health_probe.lock().unwrap();
+        assert!(taken_at.is_some(), "the first probe must be recorded");
+
+        // The cache is still well inside its 300s window, so the second call
+        // must not re-probe: an unchanged timestamp is the only thing that
+        // distinguishes a hit from a fresh probe that happens to agree.
+        let second = send_request(&router, Method::GET, "/health", None, None).await;
+        assert_eq!(second.status, axum::http::StatusCode::OK);
+        assert_eq!(second.json["status"], "ok");
+        let after_second = *state.health_probe.lock().unwrap();
+        assert_eq!(after_second, taken_at);
+    }
+
+    #[tokio::test]
+    async fn health_detail_reprobes_once_the_cache_expires() {
+        let (mut state, _dir) = create_test_state();
+        {
+            let config = Arc::make_mut(&mut state.config);
+            config.server.health_detail = true;
+            config.server.health_cache_secs = 5;
+        }
+        // An entry far outside the 5s window, and a stored `false` so the
+        // answer can only come from a fresh probe rather than from the seed.
+        *state.health_probe.lock().unwrap() =
+            Some((Instant::now() - Duration::from_secs(3600), false));
+        let router = test_router(state.clone());
+
+        let resp = send_request(&router, Method::GET, "/health", None, None).await;
+        assert_eq!(resp.json["status"], "ok");
+        let (_, ok) = state.health_probe.lock().unwrap().expect("re-probed");
+        assert!(ok, "the stale entry must not be served");
+    }
+
+    #[tokio::test]
+    async fn health_detail_reports_degraded_from_a_cached_failure() {
+        let (mut state, _dir) = create_test_state();
+        {
+            let config = Arc::make_mut(&mut state.config);
+            config.server.health_detail = true;
+            config.server.health_cache_secs = 300;
+        }
+        // What a probe that ran while the database was down leaves behind.
+        let seeded = (Instant::now(), false);
+        *state.health_probe.lock().unwrap() = Some(seeded);
+        let router = test_router(state.clone());
+
+        let resp = send_request(&router, Method::GET, "/health", None, None).await;
+        assert_eq!(resp.status, axum::http::StatusCode::OK);
+        assert_eq!(resp.json["status"], "degraded");
+        assert_eq!(*state.health_probe.lock().unwrap(), Some(seeded));
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_health_check_waits_rather_than_probing_again() {
+        let (mut state, _dir) = create_test_state();
+        {
+            let config = Arc::make_mut(&mut state.config);
+            config.server.health_detail = true;
+            config.server.health_cache_secs = 5;
+        }
+        // Hold the lock the way the probe does: whoever has it is the caller
+        // that runs the database query, everyone else is meant to wait.
+        let probing = state.health_probe_lock.lock().await;
+        let racing_state = state.clone();
+        let racing = tokio::spawn(async move { db_is_reachable(&racing_state).await });
+
+        // Well inside `HEALTH_PROBE_WAIT`, so this caller owes an answer to
+        // nobody and has nothing to answer from either: it must still be
+        // waiting. Far longer than this query takes - SQLite answers it in
+        // well under a millisecond - so a second probe would have finished and
+        // written the cache by now if starting one were possible.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !racing.is_finished(),
+            "a caller arriving while a probe runs must not start another"
+        );
+        assert!(
+            state.health_probe.lock().unwrap().is_none(),
+            "nothing may be cached until the running probe reports"
+        );
+
+        drop(probing);
+        assert!(racing.await.expect("the waiting caller must not panic"));
+    }
+
+    /// The bound on that wait. This is the only test that pays real wall-clock
+    /// time for it - see the note beside [`HEALTH_PROBE_WAIT`] about why the
+    /// cheap version is unavailable here.
+    #[tokio::test]
+    async fn an_unanswered_probe_is_reported_as_unreachable() {
+        let (mut state, _dir) = create_test_state();
+        {
+            let config = Arc::make_mut(&mut state.config);
+            config.server.health_detail = true;
+            config.server.health_cache_secs = 5;
+        }
+        // Expired, and previously healthy: exactly the state in which answering
+        // "ok" would be health check telling a lie to keep the page green.
+        *state.health_probe.lock().unwrap() =
+            Some((Instant::now() - Duration::from_secs(3600), true));
+
+        let probing = state.health_probe_lock.lock().await;
+        let racing_state = state.clone();
+        let racing = tokio::spawn(async move { db_is_reachable(&racing_state).await });
+
+        tokio::time::sleep(HEALTH_PROBE_WAIT + Duration::from_millis(200)).await;
+        drop(probing);
+        assert!(
+            racing.is_finished(),
+            "a caller must not queue behind a probe that never reports"
+        );
+        assert!(!racing.await.expect("the caller must not panic"));
+    }
+
+    /// The case the lock cannot catch: it has already been released, because
+    /// `run_blocking` gave up on the probe - but the task is still holding a
+    /// reader, and a second one would strand another.
+    #[tokio::test]
+    async fn a_stranded_probe_is_not_joined_by_another() {
+        let (mut state, _dir) = create_test_state();
+        {
+            let config = Arc::make_mut(&mut state.config);
+            config.server.health_detail = true;
+            config.server.health_cache_secs = 5;
+        }
+        let expired = (Instant::now() - Duration::from_secs(3600), true);
+        *state.health_probe.lock().unwrap() = Some(expired);
+        state.health_probe_inflight.store(true, Ordering::SeqCst);
+
+        assert!(
+            !db_is_reachable(&state).await,
+            "with no way to probe, the only honest answer is unreachable"
+        );
+        assert_eq!(
+            *state.health_probe.lock().unwrap(),
+            Some(expired),
+            "no probe ran, so no result was recorded"
+        );
+        assert!(
+            state.health_probe_stranded.load(Ordering::SeqCst),
+            "the stranding has to be logged, or a permanently failing \
+             /health would say nothing at all"
+        );
+
+        // The check is polled far more often than it changes state, so the
+        // second caller has to stay quiet about the same stranding.
+        assert!(!db_is_reachable(&state).await);
+        assert!(state.health_probe_stranded.load(Ordering::SeqCst));
+    }
+
+    /// The one-shot log has to re-arm, or a second stranding - after the first
+    /// stranded task finally came back - would pass unreported too.
+    #[test]
+    fn returning_from_a_probe_re_arms_the_stranding_warning() {
+        let (state, _dir) = create_test_state();
+        state.health_probe_inflight.store(true, Ordering::SeqCst);
+        state.health_probe_stranded.store(true, Ordering::SeqCst);
+        drop(ClearProbeOnDrop {
+            inflight: Arc::clone(&state.health_probe_inflight),
+            stranded: Arc::clone(&state.health_probe_stranded),
+        });
+        assert!(!state.health_probe_inflight.load(Ordering::SeqCst));
+        assert!(
+            !state.health_probe_stranded.load(Ordering::SeqCst),
+            "the next stranding must be reported too"
+        );
+    }
+
+    /// Why it is cleared by `Drop` and not by a trailing `store`: a panicking
+    /// query unwinds past the rest of that closure, which would leave /health
+    /// permanently degraded and unable to try again.
+    #[test]
+    fn a_panicking_probe_still_clears_the_flag() {
+        let inflight = Arc::new(AtomicBool::new(true));
+        let stranded = Arc::new(AtomicBool::new(true));
+        let in_thetask = Arc::clone(&inflight);
+        let stranded_in_the_task = Arc::clone(&stranded);
+        let outcome = std::panic::catch_unwind(move || {
+            let _guard = ClearProbeOnDrop {
+                inflight: in_thetask,
+                stranded: stranded_in_the_task,
+            };
+            panic!("the query failed");
+        });
+        assert!(outcome.is_err(), "the closure must actually unwind");
+        assert!(!inflight.load(Ordering::SeqCst));
+        assert!(!stranded.load(Ordering::SeqCst));
+    }
+
+    /// The other side of that flag: it has to come back down, or one stranded
+    /// probe would turn the check off permanently.
+    #[tokio::test]
+    async fn a_finished_probe_clears_the_way_for_the_next_one() {
+        let (state, _dir) = create_test_state();
+        assert!(db_is_reachable(&state).await, "a healthy database answers");
+        assert!(
+            !state.health_probe_inflight.load(Ordering::SeqCst),
+            "the flag must not outlive the task it describes"
+        );
+        assert!(state.health_probe.lock().unwrap().is_some());
+
+        // And the next call is answered from the cache that wrote, so nothing
+        // ran again to clear anything.
+        assert!(db_is_reachable(&state).await);
     }
 
     #[tokio::test]

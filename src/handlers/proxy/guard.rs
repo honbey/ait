@@ -24,7 +24,14 @@ pub(crate) fn parse_usage(body: &[u8]) -> UsageTokens {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return UsageTokens::default();
     };
+    parse_usage_value(&val)
+}
 
+/// [`parse_usage`] on a payload that is already parsed.
+///
+/// The non-streamed path transforms the response into a `Value` anyway, and
+/// serializing it just to parse it again peaks at several times the body size.
+pub(crate) fn parse_usage_value(val: &serde_json::Value) -> UsageTokens {
     // Responses API streaming terminal events (response.completed etc.)
     // nest usage inside the response object; all other payloads carry it
     // at the top level.
@@ -214,6 +221,19 @@ mod tests {
         let body = br#"{"usage":{"prompt_tokens":10,"completion_tokens":20,"completion_tokens_details":{"cached_tokens":7}}}"#;
         let u = parse_usage(body);
         assert_eq!(u.cached_tokens, Some(7));
+    }
+
+    #[test]
+    fn parse_usage_value_matches_parse_usage_on_the_same_payload() {
+        let body = br#"{"usage":{"prompt_tokens":10,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":5}}}"#;
+        let val: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let from_value = parse_usage_value(&val);
+        let from_bytes = parse_usage(body);
+        assert_eq!(from_value.prompt_tokens, from_bytes.prompt_tokens);
+        assert_eq!(from_value.completion_tokens, from_bytes.completion_tokens);
+        assert_eq!(from_value.total_tokens, from_bytes.total_tokens);
+        assert_eq!(from_value.cached_tokens, from_bytes.cached_tokens);
+        assert_eq!(from_value.total_tokens, Some(30));
     }
 
     #[test]

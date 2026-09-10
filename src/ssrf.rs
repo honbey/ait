@@ -25,6 +25,7 @@ async fn resolve_and_check(
     allowed_cidrs: &[String],
     dns_cache: &Arc<DashMap<String, (Vec<IpAddr>, Instant)>>,
     provider_name: &str,
+    max_entries: usize,
 ) -> Result<Vec<IpAddr>, SsrfDeny> {
     let host = url.host_str().ok_or(SsrfDeny::NoHost)?;
     // `Url::host_str` renders IPv6 literals with brackets, and `lookup_host`
@@ -62,7 +63,7 @@ async fn resolve_and_check(
         .map(|entry| entry.1.elapsed() >= CACHE_TTL)
         .unwrap_or(true);
     if stale {
-        dns_cache.insert(host.to_string(), (ips.clone(), Instant::now()));
+        insert_capped(dns_cache, host, (ips.clone(), Instant::now()), max_entries);
     }
 
     Ok(ips)
@@ -75,8 +76,9 @@ pub(crate) async fn check_ssrf(
     allowed_cidrs: &[String],
     dns_cache: &Arc<DashMap<String, (Vec<IpAddr>, Instant)>>,
     provider_name: &str,
+    max_entries: usize,
 ) -> Result<Vec<IpAddr>, (axum::http::StatusCode, axum::Json<AitError>)> {
-    resolve_and_check(url, allowed_cidrs, dns_cache, provider_name)
+    resolve_and_check(url, allowed_cidrs, dns_cache, provider_name, max_entries)
         .await
         .map_err(|_| AitError::upstream_error(502, "upstream request failed").into_response())
 }
@@ -87,8 +89,9 @@ pub(crate) async fn check_ssrf_config(
     allowed_cidrs: &[String],
     dns_cache: &Arc<DashMap<String, (Vec<IpAddr>, Instant)>>,
     provider_name: &str,
+    max_entries: usize,
 ) -> Result<(), AitError> {
-    match resolve_and_check(url, allowed_cidrs, dns_cache, provider_name).await {
+    match resolve_and_check(url, allowed_cidrs, dns_cache, provider_name, max_entries).await {
         Ok(_) => Ok(()),
         Err(SsrfDeny::NoHost) => Err(AitError::bad_request("base_url must include a host")),
         Err(SsrfDeny::DnsFailed(e)) => {
@@ -304,8 +307,10 @@ const BLOCKED_V6: &[(Ipv6Addr, u8)] = &[
     // Local-use NAT64 (RFC 8215): distinct from the `64:ff9b::/96` prefix
     // `normalize_ip` decodes into an IPv4 address.
     (Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48),
-    // 2001:db8::/32 (documentation) is absent for the same reason as the IPv4
-    // documentation ranges: it is what the tests use as a public literal.
+    // Teredo (RFC 4380). 2001:0::/32 only - it does not reach the
+    // documentation range 2001:db8::/32, which is a different /32 under the
+    // same first group, so that one is still reachable as it is for IPv4.
+    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32),
 ];
 
 fn is_blocked_v4(ip: &Ipv4Addr) -> bool {
@@ -394,6 +399,9 @@ fn ipv6_in_prefix(ip: &Ipv6Addr, prefix: &Ipv6Addr, len: u8) -> bool {
 mod tests {
     use super::*;
 
+    /// High enough that the tests not about eviction never hit it.
+    const TEST_CACHE_MAX_ENTRIES: usize = 1000;
+
     fn allowed(ip: &str) -> bool {
         is_allowed(&ip.parse().unwrap(), &[])
     }
@@ -433,6 +441,18 @@ mod tests {
 
     #[test]
     fn public_ipv6_allowed() {
+        assert!(allowed("2001:db8::1"));
+    }
+
+    #[test]
+    fn v6_teredo_blocked() {
+        // 2001::/32 (RFC 4380) is a tunnel: where such an address leads is
+        // decided by the tunnel endpoint, not by the routing table. It is the
+        // /32 next to the documentation range rather than a parent of it, so
+        // 2001:db8::/32 stays reachable - asserted here because the two are
+        // easy to confuse from their first group alone.
+        assert!(!allowed("2001::1"));
+        assert!(!allowed("2001:0:4136:e378:8000:63bf:3fff:fdd2"));
         assert!(allowed("2001:db8::1"));
     }
 
@@ -580,7 +600,8 @@ mod tests {
         // the `64:ff9b::/96` form into an IPv4 address.
         assert!(!allowed("ff02::1"));
         assert!(!allowed("64:ff9b:1::c0a8:1"));
-        // Documentation space stays reachable, as it does for IPv4.
+        // Documentation space stays reachable, as it does for IPv4: Teredo is
+        // the /32 next to it, not a parent of it.
         assert!(allowed("2001:db8::1"));
     }
 
@@ -651,8 +672,14 @@ mod tests {
     async fn check_ssrf_config_no_host_returns_bad_request() {
         let dns_cache = Arc::new(DashMap::new());
         let url = reqwest::Url::parse("http:///no-host").unwrap();
-        let result =
-            check_ssrf_config(&url, &["127.0.0.1/8".to_string()], &dns_cache, "test").await;
+        let result = check_ssrf_config(
+            &url,
+            &["127.0.0.1/8".to_string()],
+            &dns_cache,
+            "test",
+            TEST_CACHE_MAX_ENTRIES,
+        )
+        .await;
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.message.contains("host"));
@@ -666,10 +693,41 @@ mod tests {
             (vec!["10.0.0.1".parse().unwrap()], Instant::now()),
         );
         let url = reqwest::Url::parse("http://internal.test/api").unwrap();
-        let result = check_ssrf_config(&url, &[], &dns_cache, "test").await;
+        let result = check_ssrf_config(&url, &[], &dns_cache, "test", TEST_CACHE_MAX_ENTRIES).await;
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.message.contains("blocked"));
+    }
+
+    /// The verdict is not sticky: the gate runs against the addresses held for
+    /// the name on every request, so one request being allowed does not let a
+    /// later one through.
+    ///
+    /// Both entries are written by hand, nothing here resolves - no test drives
+    /// `lookup_host`, and whether a repointed name is ever *noticed* is decided
+    /// by the cache TTL. What is testable without a resolver is this half
+    /// only: the check is neither cached nor skipped once a name has passed.
+    #[tokio::test]
+    async fn an_earlier_allow_does_not_carry_over_to_a_private_answer() {
+        let dns_cache: Arc<DashMap<String, (Vec<IpAddr>, Instant)>> = Arc::new(DashMap::new());
+        let url = reqwest::Url::parse("http://rebind.test/api").unwrap();
+
+        dns_cache.insert(
+            "rebind.test".to_string(),
+            (vec!["192.0.2.1".parse().unwrap()], Instant::now()),
+        );
+        let before = check_ssrf_config(&url, &[], &dns_cache, "test", TEST_CACHE_MAX_ENTRIES).await;
+        assert!(before.is_ok(), "the first answer is public");
+
+        // Same name, private addresses now - what a re-resolution leaves
+        // behind after the entry aged out.
+        dns_cache.insert(
+            "rebind.test".to_string(),
+            (vec!["127.0.0.1".parse().unwrap()], Instant::now()),
+        );
+        let after = check_ssrf_config(&url, &[], &dns_cache, "test", TEST_CACHE_MAX_ENTRIES).await;
+        assert!(after.is_err(), "a private answer must still be refused");
+        assert!(after.unwrap_err().message.contains("blocked"));
     }
 
     #[tokio::test]
@@ -680,7 +738,7 @@ mod tests {
             (vec!["10.0.0.1".parse().unwrap()], Instant::now()),
         );
         let url = reqwest::Url::parse("http://internal.test/api").unwrap();
-        let result = check_ssrf(&url, &[], &dns_cache, "test").await;
+        let result = check_ssrf(&url, &[], &dns_cache, "test", TEST_CACHE_MAX_ENTRIES).await;
         assert!(result.is_err());
         let (status, _) = result.unwrap_err();
         assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
@@ -701,7 +759,7 @@ mod tests {
             let url = reqwest::Url::parse(raw).unwrap();
             assert_eq!(url.host_str(), Some("127.0.0.1"), "{raw} must normalize");
             let dns_cache = Arc::new(DashMap::new());
-            let err = check_ssrf_config(&url, &[], &dns_cache, "test")
+            let err = check_ssrf_config(&url, &[], &dns_cache, "test", TEST_CACHE_MAX_ENTRIES)
                 .await
                 .expect_err("{raw} must be rejected");
             assert!(err.message.contains("blocked"), "{raw}: {err:?}");
@@ -712,7 +770,7 @@ mod tests {
     async fn check_ssrf_config_rejects_ipv4_mapped_ipv6_literal() {
         let dns_cache = Arc::new(DashMap::new());
         let url = reqwest::Url::parse("http://[::ffff:127.0.0.1]/api").unwrap();
-        let err = check_ssrf_config(&url, &[], &dns_cache, "test")
+        let err = check_ssrf_config(&url, &[], &dns_cache, "test", TEST_CACHE_MAX_ENTRIES)
             .await
             .unwrap_err();
         assert!(err.message.contains("blocked"));
@@ -726,7 +784,7 @@ mod tests {
         let dns_cache = Arc::new(DashMap::new());
         let url = reqwest::Url::parse("http://[2001:db8::1]:11434/v1").unwrap();
         assert_eq!(url.host_str(), Some("[2001:db8::1]"));
-        check_ssrf_config(&url, &[], &dns_cache, "test")
+        check_ssrf_config(&url, &[], &dns_cache, "test", TEST_CACHE_MAX_ENTRIES)
             .await
             .expect("a public IPv6 literal must resolve");
     }
@@ -739,8 +797,14 @@ mod tests {
             (vec!["127.0.0.1".parse().unwrap()], Instant::now()),
         );
         let url = reqwest::Url::parse("http://allowed.test/api").unwrap();
-        let result =
-            check_ssrf_config(&url, &["127.0.0.1/8".to_string()], &dns_cache, "test").await;
+        let result = check_ssrf_config(
+            &url,
+            &["127.0.0.1/8".to_string()],
+            &dns_cache,
+            "test",
+            TEST_CACHE_MAX_ENTRIES,
+        )
+        .await;
         assert!(result.is_ok());
     }
 
@@ -753,7 +817,7 @@ mod tests {
         // was repointed at a public address.
         let dns_cache: Arc<DashMap<String, (Vec<IpAddr>, Instant)>> = Arc::new(DashMap::new());
         let url = reqwest::Url::parse("http://127.0.0.1/api").unwrap();
-        let result = check_ssrf(&url, &[], &dns_cache, "test").await;
+        let result = check_ssrf(&url, &[], &dns_cache, "test", TEST_CACHE_MAX_ENTRIES).await;
         assert!(result.is_err());
         assert!(dns_cache.is_empty(), "blocked host must not be cached");
     }
@@ -764,7 +828,9 @@ mod tests {
         let cache = &state.ssrf_dns_cache;
         // A literal IP needs no DNS, so the check runs offline.
         let url = reqwest::Url::parse("http://192.0.2.1/api").unwrap();
-        check_ssrf(&url, &[], cache, "t").await.unwrap();
+        check_ssrf(&url, &[], cache, "t", TEST_CACHE_MAX_ENTRIES)
+            .await
+            .unwrap();
         assert!(cache.contains_key("192.0.2.1"));
 
         // A hit on a fresh entry must not push the deadline out: re-arming on
@@ -774,7 +840,9 @@ mod tests {
         if let Some(mut entry) = cache.get_mut("192.0.2.1") {
             entry.1 = backdated;
         }
-        check_ssrf(&url, &[], cache, "t").await.unwrap();
+        check_ssrf(&url, &[], cache, "t", TEST_CACHE_MAX_ENTRIES)
+            .await
+            .unwrap();
         let age = cache.get("192.0.2.1").unwrap().1.elapsed();
         assert!(
             age >= Duration::from_secs(10),
@@ -787,7 +855,9 @@ mod tests {
         if let Some(mut entry) = cache.get_mut("192.0.2.1") {
             entry.1 = expired;
         }
-        check_ssrf(&url, &[], cache, "t").await.unwrap();
+        check_ssrf(&url, &[], cache, "t", TEST_CACHE_MAX_ENTRIES)
+            .await
+            .unwrap();
         let age = cache.get("192.0.2.1").unwrap().1.elapsed();
         assert!(
             age < Duration::from_secs(10),
@@ -801,9 +871,36 @@ mod tests {
         // address that the blocked ranges do not cover.
         let dns_cache: Arc<DashMap<String, (Vec<IpAddr>, Instant)>> = Arc::new(DashMap::new());
         let url = reqwest::Url::parse("http://192.0.2.1/api").unwrap();
-        let ips = check_ssrf(&url, &[], &dns_cache, "test").await.unwrap();
+        let ips = check_ssrf(&url, &[], &dns_cache, "test", TEST_CACHE_MAX_ENTRIES)
+            .await
+            .unwrap();
         assert_eq!(ips, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
         assert!(dns_cache.contains_key("192.0.2.1"));
+    }
+
+    #[tokio::test]
+    async fn dns_cache_evicts_the_oldest_past_the_cap() {
+        // A bare insert left this cache to grow until the periodic sweep next
+        // ran; every other bounded cache evicts on insert.
+        let dns_cache: Arc<DashMap<String, (Vec<IpAddr>, Instant)>> = Arc::new(DashMap::new());
+        for i in 0..8 {
+            let url = reqwest::Url::parse(&format!("http://192.0.2.{}/api", i + 1)).unwrap();
+            check_ssrf(&url, &[], &dns_cache, "t", 4).await.unwrap();
+        }
+
+        assert!(
+            dns_cache.len() <= 4,
+            "dns cache grew past the cap: {}",
+            dns_cache.len()
+        );
+        assert!(
+            !dns_cache.contains_key("192.0.2.1"),
+            "the oldest entry must be the one dropped"
+        );
+        assert!(
+            dns_cache.contains_key("192.0.2.8"),
+            "the newest entry must be kept"
+        );
     }
 
     // ── pinned_client ──

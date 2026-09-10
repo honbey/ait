@@ -1,6 +1,10 @@
 use chrono::serde::{ts_seconds, ts_seconds_option};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+use tracing::warn;
 
 pub use crate::utils::mask_api_key;
 
@@ -19,19 +23,20 @@ pub struct Provider {
     pub updated_at: DateTime<chrono::Utc>,
 }
 
-/// Rendered in place of the stored key. `Provider` is cloned into the model
-/// and provider caches, so a stray `{:?}` in a log line would otherwise print
-/// live upstream credentials.
-const REDACTED_API_KEY: &str = "***";
-
 impl std::fmt::Debug for Provider {
+    /// The same mask the admin API answers with, rather than a redaction of its
+    /// own. `Provider` is cloned into the model and provider caches, so a stray
+    /// `{:?}` in a log line is how a live upstream credential used to reach
+    /// them; the prefix and suffix are what let an operator tell two providers
+    /// apart without the key. Two renderings of the same field that disagree is
+    /// how a mask ends up being trusted further than it deserves.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Provider")
             .field("id", &self.id)
             .field("name", &self.name)
             .field("provider_type", &self.provider_type)
             .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED_API_KEY))
+            .field("api_key", &self.api_key.as_deref().map(mask_api_key))
             .field("enabled", &self.enabled)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
@@ -381,6 +386,33 @@ pub enum LogEvent {
     Shutdown,
 }
 
+/// Hand a worker a shutdown event over its bounded channel, retrying while the
+/// channel is full.
+///
+/// Returns false when the signal did not get through, so the caller knows not
+/// to join a worker that still thinks it is running - joining one that never
+/// heard would hang shutdown. The retry is bounded for the same reason the
+/// channel is: nothing on the log path may block indefinitely.
+///
+/// `tag` is only there to name the sink in the warning, both sinks sharing
+/// this being the point.
+pub(crate) fn send_shutdown(sender: &mpsc::SyncSender<LogEvent>, tag: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match sender.try_send(LogEvent::Shutdown) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(_)) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                warn!("[{tag}] shutdown signal not delivered; worker left running");
+                return false;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,8 +439,8 @@ mod tests {
             "api_key leaked into Debug output: {rendered}"
         );
         assert!(
-            rendered.contains(REDACTED_API_KEY),
-            "missing mask: {rendered}"
+            rendered.contains(&mask_api_key("sk-super-secret-value")),
+            "Debug must render the key the way the admin API does: {rendered}"
         );
     }
 

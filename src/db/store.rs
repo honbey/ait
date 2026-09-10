@@ -1,10 +1,11 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use tracing::warn;
 
 use super::models::*;
 
@@ -134,11 +135,66 @@ fn row_to_api_key_info(row: &Row) -> rusqlite::Result<ApiKeyInfo> {
     })
 }
 
+/// Whether `providers.name` already carries a unique index: either the one a
+/// UNIQUE column gets for free, or the explicit one below.
+fn provider_name_has_unique_index(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    conn.query_row("SELECT 1 FROM pragma_index_list('providers') l JOIN pragma_index_info(l.name) i WHERE l.\"unique\" = 1 AND i.name = 'name' LIMIT 1", [], |_| Ok(()))
+        .optional()
+        .map(|found| found.is_some())
+}
+
+/// How many provider names are shared by more than one row.
+fn duplicated_provider_names(conn: &Connection) -> Result<i64, rusqlite::Error> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM (SELECT name FROM providers GROUP BY name HAVING COUNT(*) > 1)",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Enforce the provider name constraint on databases created before it was in
+/// the table definition.
+///
+/// `CREATE TABLE IF NOT EXISTS` does nothing to a table that already exists,
+/// so the UNIQUE column only applies to new databases. This adds the same
+/// constraint to the rest, and only to those: a database that already has it
+/// would end up with two identical indexes.
+///
+/// It can fail legitimately - a database holding two providers with one name
+/// cannot take a unique index - and refusing to start over that would be
+/// worse than running without it. The check in `insert_provider` applies
+/// either way.
+fn ensure_provider_name_is_unique(conn: &Connection) {
+    match provider_name_has_unique_index(conn) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            warn!("could not read the providers indexes ({e}); leaving the name constraint alone");
+            return;
+        }
+    }
+
+    let sql = "CREATE UNIQUE INDEX IF NOT EXISTS idx_providers_name ON providers(name)";
+    if let Err(e) = conn.execute_batch(sql) {
+        // Naming the cause matters: only one of these is something the
+        // operator can act on, and the index has to be retried on the next
+        // start either way.
+        match duplicated_provider_names(conn) {
+            Ok(count) if count > 0 => warn!(
+                "{count} provider names are duplicated on this database, so a unique index cannot be created; rename the duplicates and restart to enforce it"
+            ),
+            _ => warn!(
+                "could not create the unique provider name index ({e}); duplicate names stay possible"
+            ),
+        }
+    }
+}
+
 fn create_tables(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS providers (
             id          TEXT PRIMARY KEY,
-            name        TEXT NOT NULL,
+            name        TEXT NOT NULL UNIQUE,
             type        TEXT NOT NULL DEFAULT 'openai_compat',
             base_url    TEXT NOT NULL,
             api_key     TEXT,
@@ -224,10 +280,17 @@ impl Database {
         // The writer is opened first: it switches the file into WAL mode, and
         // readers opened afterwards pick that mode up from the database header.
         let writer = Connection::open(path)?;
+        // synchronous=NORMAL is safe under WAL: an OS crash or power loss can
+        // lose the last commits but cannot corrupt the file - a process being
+        // killed cannot even do that - and the alternative fsyncs on every one.
+        // The cache and temp_store settings are per-connection, so
+        // readers get the same batch below.
         writer.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; \
+             PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4000; PRAGMA temp_store=MEMORY;",
         )?;
         create_tables(&writer)?;
+        ensure_provider_name_is_unique(&writer);
 
         // `.max(1)` because an empty pool makes `lock_reader` divide by zero
         // on the first read. Config rejects 0, but this is a public
@@ -238,7 +301,12 @@ impl Database {
                     let conn = Connection::open(path)?;
                     // foreign_keys is per-connection; busy_timeout keeps a WAL
                     // checkpoint from surfacing as SQLITE_BUSY on a reader.
-                    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+                    // cache_size and temp_store are per-connection too.
+                    conn.execute_batch(
+                        "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; \
+                         PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4000; \
+                         PRAGMA temp_store=MEMORY;",
+                    )?;
                     Ok(conn)
                 },
             )
@@ -303,6 +371,95 @@ mod tests {
             matches!(error, DbError::Duplicate(_)),
             "a repeated name must report Duplicate, got {error:?}"
         );
+    }
+
+    #[test]
+    fn renaming_a_provider_onto_a_taken_name_is_refused() {
+        let (db, _dir) = setup();
+        let make = |id: &str, name: &str| {
+            let mut p = crate::test_utils::create_test_provider(
+                id,
+                crate::db::ProviderType::OpenAICompat,
+                "http://127.0.0.1:1",
+            );
+            p.name = name.to_string();
+            p
+        };
+        db.insert_provider(make("p1", "first")).unwrap();
+        let second = db.insert_provider(make("p2", "second")).unwrap();
+
+        // The unique index would reject this too, but as a storage error
+        // with no mention of the name - the handler would answer 500 where
+        // a 409 is what the client did wrong.
+        let error = db
+            .update_provider(&crate::db::ProviderUpdate {
+                id: second.id.clone(),
+                name: Some("first".to_string()),
+                provider_type: None,
+                base_url: None,
+                api_key: None,
+                enabled: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, DbError::Duplicate(_)),
+            "renaming onto a taken name must report Duplicate, got {error:?}"
+        );
+
+        // Renaming it to something free, and to its own name, both work.
+        db.update_provider(&crate::db::ProviderUpdate {
+            id: second.id.clone(),
+            name: Some("third".to_string()),
+            provider_type: None,
+            base_url: None,
+            api_key: None,
+            enabled: None,
+        })
+        .unwrap();
+        db.update_provider(&crate::db::ProviderUpdate {
+            id: second.id.clone(),
+            name: Some("third".to_string()),
+            provider_type: None,
+            base_url: None,
+            api_key: None,
+            enabled: None,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_fresh_database_gets_one_unique_index_on_the_provider_name() {
+        // A UNIQUE column already carries an index of its own. Creating the
+        // explicit one unconditionally left fresh databases with two
+        // identical indexes and doubled the write cost of every insert.
+        let (db, _dir) = setup();
+        let conn = db.lock_writer();
+        let unique_on_name: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_index_list('providers') l JOIN pragma_index_info(l.name) i WHERE l.\"unique\" = 1 AND i.name = 'name'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            unique_on_name, 1,
+            "expected exactly one unique index on providers.name"
+        );
+    }
+
+    #[test]
+    fn the_name_index_is_added_only_when_the_column_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            // Shaped like a database created before the column was unique,
+            // including a duplicate it cannot index over.
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch("CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT NOT NULL); INSERT INTO providers VALUES ('a', 'dup'), ('b', 'dup');")
+                .unwrap();
+        }
+
+        let db = Database::new(path.to_str().unwrap(), 1).unwrap();
+        let conn = db.lock_writer();
+        assert_eq!(duplicated_provider_names(&conn).unwrap(), 1);
+        // The duplicate blocks the index, so the constraint stays absent.
+        assert!(!provider_name_has_unique_index(&conn).unwrap());
     }
 
     #[test]

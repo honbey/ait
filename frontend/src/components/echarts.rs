@@ -58,8 +58,13 @@ impl Chart {
         let _ = method.apply(&self.0, &args);
     }
 
+    /// `notMerge` replaces the previous option instead of merging into it.
+    /// ECharts merges by default, so a shrinking series list (a narrower time
+    /// range) left the removed series on the chart.
     pub fn set_option(&self, option: &JsValue) {
-        self.call_method("setOption", std::slice::from_ref(option));
+        let opts: JsValue = js_sys::Object::new().into();
+        let _ = js_sys::Reflect::set(&opts, &"notMerge".into(), &JsValue::TRUE);
+        self.call_method("setOption", &[option.clone(), opts]);
     }
 
     pub fn dispose(&self) {

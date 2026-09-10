@@ -29,8 +29,9 @@ impl Database {
 
         // Models refuse a duplicate name; providers never did, and two sharing
         // one are indistinguishable in the console and in the request log.
-        // Checked rather than left to a unique index, which only databases
-        // created after it was added would carry.
+        // Checked here rather than left to the unique index, because the index
+        // is best-effort - a database that already holds duplicates cannot take
+        // one - and this has to hold even there.
         let name_exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM providers WHERE name = ?1)",
@@ -85,6 +86,22 @@ impl Database {
         )?;
 
         if let Some(name) = &updates.name {
+            // Same guard as insert, minus this row: without it a rename onto a
+            // name already taken hits the unique index and surfaces as a
+            // storage error rather than a 409.
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM providers WHERE name = ?1 AND id <> ?2)",
+                    params![name, updates.id],
+                    |row| row.get(0),
+                )
+                .map_err(to_storage)?;
+            if taken {
+                return Err(DbError::Duplicate(format!(
+                    "Provider '{}' already exists",
+                    name
+                )));
+            }
             provider.name = name.clone();
         }
         if let Some(provider_type) = &updates.provider_type {
@@ -151,7 +168,7 @@ impl Database {
     pub fn list_providers(&self) -> Result<Vec<Provider>, DbError> {
         let conn = self.lock_reader();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, name, type, base_url, api_key, enabled, created_at, updated_at
                  FROM providers ORDER BY name",
             )

@@ -1,11 +1,13 @@
 /// Mask a sensitive string by keeping `prefix_len` leading chars and
 /// `suffix_len` trailing chars, replacing the middle with `******`.
 ///
-/// If the value is too short to show both parts without overlap, the whole
-/// value is replaced with `******`.
+/// The whole value is hidden unless there is room for that many characters of
+/// it: the mask itself is six of them, so a value that cannot spare six is
+/// better off hidden entirely than written back longer than it arrived and
+/// with almost nothing actually concealed.
 pub fn mask_sensitive_value(value: &str, prefix_len: usize, suffix_len: usize) -> String {
     let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= prefix_len + suffix_len {
+    if chars.len() <= prefix_len + suffix_len + 6 {
         "******".to_string()
     } else {
         let prefix: String = chars[..prefix_len].iter().collect();
@@ -30,8 +32,9 @@ mod tests {
 
     #[test]
     fn mask_multibyte_key_does_not_panic() {
-        // "密钥" x6 is 12 chars: first 6 + mask + last 3
-        let key = "密钥密钥密钥密钥密钥密钥";
+        // 9 x 2 chars: long enough that part of it survives the mask. Slicing
+        // has to happen on char boundaries, not byte offsets.
+        let key = "密钥密钥密钥密钥密钥密钥密钥密钥密钥";
         let masked = mask_api_key(key);
         assert_eq!(masked, "密钥密钥密钥******钥密钥");
     }
@@ -48,7 +51,18 @@ mod tests {
 
     #[test]
     fn mask_sensitive_value_prefix_suffix() {
-        assert_eq!(mask_sensitive_value("13800138000", 3, 2), "138******00");
+        assert_eq!(mask_sensitive_value("138001380001234", 3, 2), "138******34");
+    }
+
+    /// The mask is itself six characters, so a value that cannot spare six is
+    /// hidden whole rather than rendered longer than it came in and barely
+    /// concealed - an eleven-digit phone number was the case that prompted it.
+    #[test]
+    fn mask_sensitive_value_needs_room_for_the_mask() {
+        // Exactly prefix + suffix + 6: nothing left worth hiding.
+        assert_eq!(mask_sensitive_value("01234567890", 3, 2), "******");
+        // One more than that, and showing the ends is worth it.
+        assert_eq!(mask_sensitive_value("012345678901", 3, 2), "012******01");
     }
 
     #[test]

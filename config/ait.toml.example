@@ -3,6 +3,9 @@ host = "127.0.0.1"
 port = 8000
 # 健康检查是否返回详细信息（版本、运行时间等）
 health_detail = false
+# 详细健康检查中数据库探测结果的复用时间（秒，最低 5）
+# 探测会占用一个阻塞线程，编排系统高频轮询时缓存可避免其被占满
+health_cache_secs = 30
 # 内存缓存（api_key / model / provider / ssrf_dns）过期条目清理间隔（秒）
 cache_cleanup_interval_secs = 300
 # 内存缓存条数上限：对全部缓存（api_key / model / provider / ssrf_dns）
@@ -10,6 +13,9 @@ cache_cleanup_interval_secs = 300
 # 对 model 缓存同时是硬上限（model 名来自请求体、攻击者可控，超出后不再缓存新条目，
 # 防止恶意模型名导致缓存无限制增长）
 cache_max_entries = 1000
+# 客户端发送请求头的最长时间（秒），0 表示不限制
+# 只约束请求头，不影响响应耗时：流式与耗时较长的上游调用不受影响
+header_read_timeout_secs = 30
 # Ctrl-C 后等待 in-flight 请求完成的最大时间（秒），超时后强制退出
 graceful_timeout_secs = 10
 # 允许设置 X-Forwarded-For 的可信代理，空数组则不信任任何 XFF
@@ -29,6 +35,11 @@ enabled = true
 
 
 [database]
+# 该文件里上游 provider 的 API Key 是明文存储的（代理要用它签名上游请求），
+# 等同于凭据：收紧文件权限（含同目录的 -wal / -shm）、不要入库、备份要加密。
+# 连接以 synchronous=NORMAL 打开：进程被杀不丢提交，操作系统崩溃或断电可能丢
+# 最后几次提交（文件本身不会损坏）。唯一有实际后果的是 POST /api/api-keys——
+# 原始密钥只显示一次，若那次提交丢失，用户手里的密钥在服务端并不存在。
 path = "./data/ait.db"
 # 只读连接数（1 个写入连接之外另开）。WAL 模式下这些连接可并发读取，
 # 因此该值决定了同时能处理多少个查询——包括代理热路径上的模型解析与
@@ -38,6 +49,7 @@ reader_pool_size = 4
 [log]
 path = "./data/ait-logs.duckdb"
 # 日志保留天数（默认 30 天），过期的日志会自动清理
+# 设为 0 时截止时间为"此刻"，下一次清理会删除整张日志表（启动时会警告）
 retention_days = 30
 # 日志刷盘间隔（秒）
 flush_interval_secs = 10
@@ -72,6 +84,14 @@ level = "info"
 axum = "info"
 # TraceLayer 每次请求的响应日志级别
 tower_http_trace = "info"
+
+# 请求日志的 JSONL 镜像：每条事件（access / proxy / audit）一行 JSON，
+# 打到与上面同一条 tracing 输出（stdout），target 为 ait::jsonl，
+# 收集器（Vector 等）可按 target 选出并解析 msg。
+# 只由这项开关控制，不受 level 与 RUST_LOG 影响 —— 它是数据不是诊断信息。
+# 队列有界，持续突发下会丢弃事件；DuckDB 那份才是记录，这里只是镜像。
+[log.jsonl]
+enabled = false
 
 [proxy]
 # 代理请求超时时间
@@ -109,6 +129,8 @@ cors_allowed_origins = []
 # 是否允许跨域请求携带凭证（外部反向代理鉴权场景）。
 # 跨域部署（前端与后端不同域名）时设为 true。
 # 注意：cors_allowed_origins 含 "*" 时与凭证互斥，两者同时配置会拒绝启动
+# 另："*" 只对 /v1 生效。/api 由反向代理鉴权、本身无鉴权，配 "*" 时改为拒绝
+# 所有跨域请求，否则任意站点都能读取管理接口并签发网关密钥
 cors_allow_credentials = false
 # SSRF 白名单 CIDR（空列表则阻断所有私有 IP 出站请求）
 # 例如 ssrf_allowed_cidrs = ["127.0.0.1/32", "::1/128"] 允许本机 Ollama/LocalAI

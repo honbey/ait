@@ -6,8 +6,11 @@ set -euo pipefail
 TRUNK_VERSION="${TRUNK_VERSION:-v0.21.14}"
 TRUNK_TARGET="${TRUNK_TARGET:-x86_64-unknown-linux-musl}"
 
-# Install destination. Defaults to a dir on PATH; override with CARGO_BIN.
-CARGO_BIN="${CARGO_BIN:-/opt/data/rust/cargo/bin}"
+# Install destination. Taken from where `cargo` already is, because that is the
+# directory the shell finds by name - a fixed path here left both tools
+# installed and unreachable, which reads as if they were never installed.
+# Override with CARGO_BIN.
+CARGO_BIN="${CARGO_BIN:-$(dirname "$(command -v cargo 2>/dev/null || printf '%s' "$HOME/.cargo/bin/cargo")")}"
 
 URL="https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${TRUNK_TARGET}.tar.gz"
 

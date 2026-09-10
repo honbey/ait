@@ -25,16 +25,34 @@ edition.workspace = true
 opt-level = 3
 lto = true
 codegen-units = 1
+# Symbols stay in the binary so a panic report or a profiler on a production
+# host still resolves function names (not line numbers - `debug` is off
+# here). Explicit even though it is cargo's default, because release-wasm
+# sets the opposite, and the two are read side by side.
+#
+# Not free: they are around a fifth of the release binary. But nothing in the
+# code reads them - there is no backtrace capture - so this is the first knob
+# to turn if image size ever matters more than reading a crash report.
 strip = false
 
 [profile.release-wasm]
 inherits = "release"
 opt-level = "z"
-# Trunk's wasm-opt pass keeps the name section otherwise.
+# Without this, the custom sections wasm-bindgen leaves behind - target_features
+# among them - survive the pipeline and ship to the browser.
 strip = true
-# NOTE: panic = "abort" is deliberately NOT set here. The profile is
-# workspace-wide, and the backend's run_guarded (analytics) relies on
-# unwinding to contain panics.
+# NOTE: panic = "abort" is deliberately NOT set here.
+#
+# It buys nothing: wasm32-unknown-unknown has no unwinder at all (`-C
+# panic=unwind` fails with "the crate `panic_unwind` does not have the
+# panic strategy `unwind`"), so the default here is already abort and builds
+# with and without this setting come out the same size.
+#
+# It is also not free: profiles are workspace-wide, so a build made with this
+# one takes the backend along, where the same reasoning as [profile.dev]
+# applies and run_guarded (analytics) additionally needs unwinding to keep a
+# panicking query from unwinding past the worker that owns the only DuckDB
+# connection.
 
 [profile.dev]
 debug = "line-tables-only"
@@ -72,17 +90,29 @@ tokio-util = { version = "0.7", default-features = false }
 
 # HTTP server
 axum = { version = "0.8", features = ["json"] }
+tower = { version = "0.5", features = ["util"] }
+# Direct dependencies only because `axum::serve` hides the connection builder,
+# and `header_read_timeout` lives on it. Both must stay on the version axum pulls.
+# `server-auto` is deliberately off: it pulls in hyper/http2, which would put h2c
+# on the listener when nothing served it before, and `header_read_timeout` is an
+# HTTP/1 setting that h2 would bypass.
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = [
+  "tokio",
+  "server",
+  "http1",
+  "server-graceful",
+  "service",
+] }
 tower-http = { version = "0.7", features = [
   "trace",
   "fs",
   "cors",
-  "compression-gzip",
   "timeout",
 ] }
 reqwest = { version = "0.13", default-features = false, features = [
   "rustls",
   "stream",
-  "blocking",
 ] }
 
 # Config
@@ -90,6 +120,8 @@ config = "0.15"
 
 # Database
 rusqlite = { version = "0.40", features = ["bundled"] }
+# Log store and analytics
+duckdb = { version = "1.10504.0", features = ["bundled", "chrono"] }
 
 # UUID
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -119,11 +151,9 @@ dashmap = "6.2"
 
 # Multi-pattern substring matching (DLP sensitive-value scan)
 aho-corasick = "1"
-duckdb = { version = "1.10504.0", features = ["bundled", "chrono"] }
 
 # Enum utilities
 strum = { version = "0.28", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"
-tower = { version = "0.5", features = ["util"] }

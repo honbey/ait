@@ -41,6 +41,9 @@ fn default_expiry_str() -> String {
 
 fn expires_at_display(expires_at: Option<i64>) -> String {
     match expires_at {
+        // The API never returns 0 for a cleared expiry (it serializes null),
+        // but `opt_ts` maps an unreadable stored value to the epoch, and
+        // `timestamp_str(0)` is an empty string - render either as "-".
         Some(ts) if ts > 0 => timestamp_str(ts),
         _ => "-".to_string(),
     }
@@ -202,33 +205,7 @@ pub fn ApiKeysPage() -> impl IntoView {
                     .into_any()
             }
             (ApiKeyModal::Delete(key), None) => {
-                let key_id = key.id().read_untracked().to_owned();
-                let item_name = key.name().read_untracked().to_owned();
-                let delete_action: Action<(), Result<(), String>> = Action::new_local({
-                    let kid = key_id.clone();
-                    move |_: &()| {
-                        let kid = kid.clone();
-                        async move { api::delete_api_key(&kid).await.map_err(|e| e.to_string()) }
-                    }
-                });
-                let on_success = move || {
-                    state.items().write().retain(|k| k.id != key_id);
-                    on_close();
-                };
-                // Built inside a render closure, so this is not disposed with
-                // the modal: it accumulates in the page's arena until the page
-                // is left. At open/close frequency that is negligible; it needs
-                // a component of its own if this ever renders per row.
-                view! {
-                    <DeleteConfirmModal
-                        entity_name=Box::new(t!(ApiKey))
-                        item_name
-                        action=delete_action
-                        on_close
-                        on_success
-                    />
-                }
-                    .into_any()
+                view! { <ApiKeyDeleteModal key state on_close /> }.into_any()
             }
             (ApiKeyModal::Detail(key), None) => {
                 view! { <ApiKeyDetailModal key=key on_close /> }.into_any()
@@ -267,13 +244,16 @@ fn ApiKeyFormModal(
             .map(|f| *f.enabled().read_untracked())
             .unwrap_or(true),
     );
-    let expires_date = RwSignal::new(
-        edit_model
-            .and_then(|f| f.expires_at().read_untracked().to_owned())
-            .map(ts_to_datetime_str)
-            .unwrap_or_else(default_expiry_str),
-    );
-    let clear_expiry = RwSignal::new(false);
+    // The +30 day default is create-only: seeding it while editing a key that
+    // never expires would silently give it one on save. Leave the field empty
+    // and pre-arm `clear_expiry` so the toggle matches what is stored.
+    let edit_expires_at = edit_model.and_then(|f| f.expires_at().read_untracked().to_owned());
+    let expires_date = RwSignal::new(match edit_expires_at {
+        Some(ts) => ts_to_datetime_str(ts),
+        None if is_edit => String::new(),
+        None => default_expiry_str(),
+    });
+    let clear_expiry = RwSignal::new(is_edit && edit_expires_at.is_none());
     let form_error = RwSignal::new(String::new());
 
     let save_action: Action<ApiKeyFormInput, Result<ApiKey, String>> = Action::new_local({
@@ -348,6 +328,10 @@ fn ApiKeyFormModal(
             Some(Err(e)) => {
                 consumed.set(true);
                 form_error.set(e);
+                // A failed write may still have landed server-side: an api
+                // key is created before the answer is sent, so reload rather
+                // than let a retry silently make a second one.
+                on_refetch();
             }
             None => {}
         }
@@ -415,6 +399,43 @@ fn ApiKeyFormModal(
                 <ToggleField id="form-enabled" signal=enabled label=ts!(StatusEnabled) />
             </Show>
         </FormModalShell>
+    }
+}
+
+/// Its own component so the delete action is created under an owner that is
+/// disposed with the modal. Built inline in the page's render closure it was
+/// re-created on every open and left behind in the arena.
+#[component]
+fn ApiKeyDeleteModal(
+    key: Field<ApiKey>,
+    state: Store<ApiKeysStore>,
+    on_close: impl Fn() + 'static + Clone + Send,
+) -> impl IntoView {
+    let key_id = key.id().read_untracked().to_owned();
+    let delete_action: Action<(), Result<(), String>> = Action::new_local({
+        let kid = key_id.clone();
+        move |_: &()| {
+            let kid = kid.clone();
+            async move { api::delete_api_key(&kid).await.map_err(|e| e.to_string()) }
+        }
+    });
+    let on_success = {
+        let retained_id = key_id.clone();
+        let close = on_close.clone();
+        move || {
+            state.items().write().retain(|k| k.id != retained_id);
+            close();
+        }
+    };
+
+    view! {
+        <DeleteConfirmModal
+            entity_name=Box::new(t!(ApiKey))
+            item_name=key.name().read_untracked().to_owned()
+            action=delete_action
+            on_close
+            on_success
+        />
     }
 }
 
